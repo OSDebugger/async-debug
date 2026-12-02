@@ -13,6 +13,10 @@ export class AsyncInspectorPanel {
     private _treeRoots: Map<number, TreeNode> = new Map(); // root CID -> tree node
     /** Cache of the last snapshot, used by selectNode to find frame indices. */
     private _lastSnapshot: SnapshotData | undefined;
+    /** Tracks sync-code stops so the "no async activity" notice fires once per transition. */
+    private _lastNoAsync = false;
+    /** Set on clearTree / session start; first snapshot clears stale roots. */
+    private _firstSnapshot = true;
 
     private constructor(panel: vscode.WebviewPanel, extensionUri: vscode.Uri) {
         this._panel = panel;
@@ -62,6 +66,15 @@ export class AsyncInspectorPanel {
         vscode.debug.onDidChangeActiveDebugSession((session) => {
             this._debugSession = session?.type === 'ardb' ? session : undefined;
         }, null, this._disposables);
+    }
+
+    /** Clear the logical tree and push an empty view (new debug session). */
+    public clearTree(): void {
+        this._treeRoots.clear();
+        this._lastSnapshot = undefined;
+        this._lastNoAsync = false;
+        this._firstSnapshot = true;
+        this._panel.webview.postMessage({ command: 'updateTree', treeData: [] });
     }
 
     public static createOrShow(extensionUri: vscode.Uri): AsyncInspectorPanel {
@@ -152,6 +165,34 @@ export class AsyncInspectorPanel {
         const snapshot = result?.snapshot as SnapshotData | undefined;
         console.log('[AsyncInspector] handleSnapshot: result =', snapshot ? `thread_id=${snapshot.thread_id}, path.length=${snapshot.path.length}` : 'null');
         if (snapshot) {
+            // Every new debug session: first arriving snapshot clears any
+            // stale treeRoots left over from a previous run.  This handles
+            // the case where the webview panel was reused and session-lifecycle
+            // hooks (clearTree / onDidStartDebugSession) didn't fire or the
+            // postMessage was dropped due to init timing.
+            if (this._firstSnapshot) {
+                this._firstSnapshot = false;
+                this._treeRoots.clear();
+                this._lastSnapshot = undefined;
+                // Push empty tree to the webview frontend so stale DOM
+                // left over from a previous session is replaced immediately.
+                this._panel.webview.postMessage({
+                    command: 'updateTree',
+                    treeData: [],
+                });
+            }
+
+            // B': stopped in sync code (empty shadow stack). Notify once per
+            // transition; keep the last logical tree rather than fabricating
+            // one from the physical stack.
+            if (snapshot.no_async) {
+                if (!this._lastNoAsync) {
+                    this._lastNoAsync = true;
+                    vscode.window.showInformationMessage('ARD: 当前停在同步代码，无异步活动');
+                }
+                return;
+            }
+            this._lastNoAsync = false;
             this._lastSnapshot = snapshot;
             this.updateTreeFromSnapshot(snapshot);
 

@@ -468,17 +468,6 @@ def _arg_reg() -> str:
         return "x0"
     return "rdi"  # x86_64
 
-def _arg_reg() -> str:
-    """Return the register name for the first C argument on the current architecture."""
-    try:
-        arch = gdb.selected_frame().architecture().name()
-    except Exception:
-        return "rdi"
-    if "riscv" in arch:
-        return "a0"
-    if "aarch64" in arch:
-        return "x0"
-    return "rdi"  # x86_64
 
 def _current_pc() -> int:
     return int(gdb.parse_and_eval("$pc"))
@@ -1094,7 +1083,8 @@ def _extract_raw_ptr(val: gdb.Value, depth: int = 0) -> int:
 
         # Pointer or reference — this is what we want
         if code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
-            return int(val)
+            result = int(val)
+            return result if result > 0xffff else 0
 
         # Struct — drill into known wrapper fields
         if code == gdb.TYPE_CODE_STRUCT:
@@ -1124,6 +1114,53 @@ def _extract_raw_ptr(val: gdb.Value, depth: int = 0) -> int:
         return result if result > 0xffff else 0
     except Exception:
         return 0
+
+
+def _read_env_ptr_from_frame(frame, max_retries: int = 3) -> int:
+    """Extract async env ptr from a GDB frame, retrying on garbage.
+
+    On JTAG/OpenOCD targets, register and memory reads can return stale or
+    zeroed values due to DMI timeouts.  We retry with cache flush to give
+    the hardware another chance.
+
+    Returns 0 if all attempts yield an invalid pointer.
+    """
+    for attempt in range(max_retries):
+        this_ptr = 0
+        try:
+            frame.select()
+            block = frame.block()
+            for sym in block:
+                if sym.is_argument:
+                    val = frame.read_var(sym)
+                    this_ptr = _extract_raw_ptr(val)
+                    break
+        except Exception:
+            pass
+
+        if this_ptr:
+            return this_ptr
+
+        # Fallback: read the frame's saved argument register
+        try:
+            frame.select()
+            reg_val = frame.read_register(_arg_reg())
+            if reg_val is not None:
+                this_ptr = _extract_raw_ptr(reg_val)
+        except Exception:
+            pass
+
+        if this_ptr:
+            return this_ptr
+
+        # Garbage or zero: flush GDB caches and retry
+        if attempt < max_retries - 1:
+            try:
+                gdb.execute("maintenance flush register-cache")
+            except Exception:
+                pass
+
+    return 0
 
 
 def _callee_candidates(addr: int) -> list[str]:
@@ -1599,6 +1636,14 @@ class ARDGetSnapshotCommand(gdb.Command):
             "thread_id": tid,
             "path": []
         }
+
+        # B': empty shadow stack means we are stopped in sync code (no traced
+        # poll active).  Do not fabricate a logical tree from the physical
+        # stack; flag it so the panel notifies instead of rendering.
+        if not stack:
+            snapshot["no_async"] = True
+            gdb.write(json.dumps(snapshot) + "\n")
+            return
         
         # 1. Extract the shadow stack (traced coroutines and functions)
         top_async_func = ""
@@ -1681,65 +1726,28 @@ class ARDGetSnapshotCommand(gdb.Command):
                     node_addr = hex(frame.pc())
 
                     if frame_type == "async":
-                        # For async frames, try to read the env ptr from the
-                        # frame's debug info (first argument / self).
+                        # Retry-aware env ptr extraction (JTAG DMI reads may
+                        # timeout and return garbage on first attempt).
                         node_state = "N/A"
-                        this_ptr = 0
-                        try:
-                            frame.select()
-                            block = frame.block()
-                            for sym in block:
-                                if sym.is_argument:
-                                    val = frame.read_var(sym)
-                                    # The first arg is typically Pin<&mut Self>.
-                                    # Pin { __pointer: &mut T } — we need the
-                                    # raw pointer inside.  Try to drill through
-                                    # Pin and reference layers.
-                                    this_ptr = _extract_raw_ptr(val)
-                                    break
-                        except Exception:
-                            pass
-                        # Fallback: read the frame's OWN saved argument register
-                        # (restored via CFA). Do NOT use the global $a0 — it
-                        # belongs to the innermost frame and is meaningless for
-                        # intermediate async frames on the physical stack.
-                        if not this_ptr:
-                            try:
-                                frame.select()
-                                reg_val = frame.read_register(_arg_reg())
-                                if reg_val is not None:
-                                    this_ptr = _extract_raw_ptr(reg_val)
-                            except Exception:
-                                pass
-                        # Last resort: global arg register (only meaningful when
-                        # this frame IS the innermost one, e.g. stopped at the
-                        # poll entry itself).
-                        if not this_ptr:
-                            try:
-                                this_ptr = _reg_u64(_arg_reg())
-                            except Exception:
-                                pass
+                        this_ptr = _read_env_ptr_from_frame(frame)
 
-                        # Defer CID assignment: store this_ptr temporarily;
-                        # CIDs will be assigned in outermost-first order (after
-                        # reversing phys_tail) so that CID numbers increase
-                        # with nesting depth, matching the logical call order.
-                        if this_ptr:
-                            phys_tail.append({
-                                "type": frame_type,
-                                "cid": None,
-                                "func": fname,
-                                "addr": node_addr,
-                                "poll": 0,
-                                "state": node_state,
-                                "file": phys_file,
-                                "fullname": phys_fullname,
-                                "line": phys_line,
-                                "_this_ptr": this_ptr,
-                                "_fname": fname,
-                            })
-                            frame = frame.older()
-                            continue
+                        # Defer CID assignment; identity is resolved later
+                        # from the shadow stack (C'), not from this read.
+                        phys_tail.append({
+                            "type": frame_type,
+                            "cid": None,
+                            "func": fname,
+                            "addr": node_addr,
+                            "poll": 0,
+                            "state": node_state,
+                            "file": phys_file,
+                            "fullname": phys_fullname,
+                            "line": phys_line,
+                            "_this_ptr": this_ptr,
+                            "_fname": fname,
+                        })
+                        frame = frame.older()
+                        continue
 
                     phys_tail.append({
                         "type": frame_type,
@@ -1768,30 +1776,54 @@ class ARDGetSnapshotCommand(gdb.Command):
         # walk would assign smaller CIDs to deeper frames, reversing the
         # natural nesting order.
         for item in reversed(phys_tail):
-            if item.get("_this_ptr"):
-                this_ptr = item.pop("_this_ptr")
-                fname = item.pop("_fname")
-                try:
-                    cid_phys, is_new = _get_or_make_coro_id(fname, this_ptr)
-                    if is_new:
-                        nearby = _find_nearby_coro(fname, this_ptr)
-                        if nearby is not None and nearby != cid_phys:
-                            key_new = (fname, int(this_ptr))
-                            _CO_BY_KEY.pop(key_new, None)
-                            _CO_META.pop(cid_phys, None)
-                            _CO_POLL_SEQ.pop(cid_phys, None)
-                            cid_phys = nearby
-                    if cid_phys not in shadow_cids:
-                        item["cid"] = cid_phys
-                        item["poll"] = _CO_POLL_SEQ.get(cid_phys, 0)
-                        item["addr"] = hex(this_ptr)
-                        item["state"] = _read_env_state(fname, this_ptr)
-                except Exception:
-                    pass
+            fname = item.pop("_fname", None)
+            this_ptr = item.pop("_this_ptr", 0)
+            if not fname:
+                continue
+            # C': authoritative identity is the shadow stack (poll-entry),
+            # matched by poll symbol.  Reuse its CID so one logical instance
+            # stays one node and keeps its poll count.  Such a physical frame
+            # duplicates a shadow entry and is dropped from the path below.
+            cid_reuse = None
+            for scid in stack:
+                sym, sptr = _CO_META.get(scid, (None, 0))
+                if sym == fname:
+                    cid_reuse = scid
+                    if sptr:
+                        this_ptr = sptr
+                    break
+            if cid_reuse is not None:
+                item["_dup_shadow"] = True
+                item["cid"] = cid_reuse
+                item["poll"] = _CO_POLL_SEQ.get(cid_reuse, 0)
+                item["addr"] = hex(this_ptr)
+                item["state"] = _read_env_state(fname, this_ptr)
+                continue
+            if not this_ptr:
+                continue
+            try:
+                cid_phys, is_new = _get_or_make_coro_id(fname, this_ptr)
+                if is_new:
+                    nearby = _find_nearby_coro(fname, this_ptr)
+                    if nearby is not None and nearby != cid_phys:
+                        key_new = (fname, int(this_ptr))
+                        _CO_BY_KEY.pop(key_new, None)
+                        _CO_META.pop(cid_phys, None)
+                        _CO_POLL_SEQ.pop(cid_phys, None)
+                        cid_phys = nearby
+                if cid_phys not in shadow_cids:
+                    item["cid"] = cid_phys
+                    item["poll"] = _CO_POLL_SEQ.get(cid_phys, 0)
+                    item["addr"] = hex(this_ptr)
+                    item["state"] = _read_env_state(fname, this_ptr)
+            except Exception:
+                pass
 
         # Physical frames are captured in reverse order (deepest first),
         # so we reverse them before appending to the path.
-        snapshot["path"].extend(reversed(phys_tail))
+        snapshot["path"].extend(
+            it for it in reversed(phys_tail) if not it.get("_dup_shadow")
+        )
             
         # Output pure JSON for the Debug Adapter
         json_output = json.dumps(snapshot) + "\n"

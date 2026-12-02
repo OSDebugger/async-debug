@@ -20,7 +20,7 @@ function variablesSubstitution(str: string): string {
 }
 
 export function activate(context: vscode.ExtensionContext) {
-    console.log('ARD Debug Adapter extension is now active');
+    console.log('ARD (Async Rust Debugger) extension is now active');
 
     // Create and register debug adapter factory
     const debugAdapterFactory = new ARDDebugAdapterFactory(context);
@@ -196,9 +196,17 @@ export function activate(context: vscode.ExtensionContext) {
     // Open inspector automatically when debug session starts + setup whitelist watcher
     const onDidStartDebugSession = vscode.debug.onDidStartDebugSession((session) => {
         if (session.type === 'ardb') {
-            if (!inspectorPanel) {
-                inspectorPanel = AsyncInspectorPanel.createOrShow(context.extensionUri);
+            // Always dispose old panel first — a reused webview can retain
+            // stale DOM/JS state from the previous session and timing of
+            // postMessage during init may drop the clearTree message.
+            if (inspectorPanel) {
+                inspectorPanel.dispose();
+                inspectorPanel = undefined;
             }
+            inspectorPanel = AsyncInspectorPanel.createOrShow(context.extensionUri);
+            // New session: drop any tree left over from a previous run so the
+            // panel never shows stale coroutines before the first snapshot.
+            inspectorPanel.clearTree();
 
             // Setup whitelist file watcher
             const workspaceFolder = session.workspaceFolder?.uri.fsPath;

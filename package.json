@@ -1,6 +1,6 @@
 {
   "name": "async-rust-debugger",
-  "displayName": "Async Rust Debugger",
+  "displayName": "ARD (Async Rust Debugger)",
   "description": "Debug adapter for async Rust code with async inspector panel",
   "version": "0.1.0",
   "engines": {
@@ -46,7 +46,10 @@
             }
           },
           "attach": {
-            "required": ["target", "cwd"],
+            "required": [
+              "target",
+              "cwd"
+            ],
             "properties": {
               "target": {
                 "type": "string",
@@ -109,12 +112,22 @@
               "kernel_memory_ranges": {
                 "type": "array",
                 "description": "Kernel address ranges as [start, end) hex string pairs",
-                "default": [["0xefffffffffffffff", "0xffffffffffffffff"]]
+                "default": [
+                  [
+                    "0xefffffffffffffff",
+                    "0xffffffffffffffff"
+                  ]
+                ]
               },
               "user_memory_ranges": {
                 "type": "array",
                 "description": "User address ranges as [start, end) hex string pairs",
-                "default": [["0x0000000000000000", "0xe000000000000000"]]
+                "default": [
+                  [
+                    "0x0000000000000000",
+                    "0xe000000000000000"
+                  ]
+                ]
               },
               "border_breakpoints": {
                 "type": "array",
@@ -155,8 +168,18 @@
             "executable": "${workspaceFolder}/os/target/riscv64gc-unknown-none-elf/release/os",
             "first_breakpoint_group": "kernel",
             "program_counter_id": 32,
-            "kernel_memory_ranges": [["0xefffffffffffffff", "0xffffffffffffffff"]],
-            "user_memory_ranges": [["0x0000000000000000", "0xe000000000000000"]]
+            "kernel_memory_ranges": [
+              [
+                "0xefffffffffffffff",
+                "0xffffffffffffffff"
+              ]
+            ],
+            "user_memory_ranges": [
+              [
+                "0x0000000000000000",
+                "0xe000000000000000"
+              ]
+            ]
           }
         ]
       }

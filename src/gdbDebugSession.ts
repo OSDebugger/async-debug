@@ -46,6 +46,9 @@ import { OsProfiler, SingleStepCtx } from './osProfiler';
 
 export interface SnapshotData {
     thread_id: number;
+    /** Set when the shadow stack is empty (stopped in sync code): no logical
+     *  tree is produced; the panel should notify rather than render. */
+    no_async?: boolean;
     path: Array<{
         type: 'async' | 'sync';
         cid: number | null;
