@@ -154,9 +154,30 @@ _CO_META = {}          # coro_id -> (poll_sym, this_ptr)
 _CO_POLL_SEQ = {}      # coro_id -> poll_count
 _TLS_STACK = {}        # thread_num -> [coro_id, ...]
 
+_THREAD_ID_CACHE = {"tid": None, "count": -1}
+
 def _thread_id() -> int:
+    # 单线程（K3 SMP=1）时 selected_thread 恒定，缓存避免每次停顿一次
+    # JTAG 查询（实测约 0.98s）；多线程每次重查保证正确。线程数变化由
+    # new_thread 事件失效（见 install）。
+    if _THREAD_ID_CACHE["count"] == 1 and _THREAD_ID_CACHE["tid"] is not None:
+        return _THREAD_ID_CACHE["tid"]
     t = gdb.selected_thread()
-    return t.num if t is not None else 0
+    tid = t.num if t is not None else 0
+    try:
+        _THREAD_ID_CACHE["count"] = len(gdb.selected_inferior().threads())
+    except Exception:
+        _THREAD_ID_CACHE["count"] = -1
+    if _THREAD_ID_CACHE["count"] == 1:
+        _THREAD_ID_CACHE["tid"] = tid
+    else:
+        _THREAD_ID_CACHE["tid"] = None
+    return tid
+
+def _on_new_thread(event):
+    # 线程数变化（多核初始化等）→ 失效单线程缓存，下次 _thread_id 重算。
+    _THREAD_ID_CACHE["count"] = -1
+    _THREAD_ID_CACHE["tid"] = None
 
 def _get_or_make_coro_id(poll_sym: str, this_ptr: int):
     """
@@ -272,6 +293,24 @@ _RUN_SCOPED_BPS = []
 
 _CALLSITE_INSTALLED_FOR_FN = set()   # per-run: avoid re-installing callsite BPs
 _CALLSITE_ADDRS_BY_FN: dict[str, list[int]] = {}  # 函数名 -> 已装 callsite 地址（save/restore 用）
+# 调用点目标缓存：(程序名, 调用点地址) -> 被调函数目标。
+# 直接调用与扫描期可配对的 auipc+jalr 在扫描/装断点时写入；
+# 真间接调用在首次命中按描述算出目标后写入。
+# 只在目标解析成功时存在条目，缺失表示仍需命中时解析。
+_CALLSITE_TARGET_CACHE: dict[tuple[str, int], int] = {}
+# 真间接调用的操作数描述缓存：(程序名, 调用点地址) -> 描述元组。
+# 扫描期断点尚未写入，指令还是真实指令，此时解析操作数；命中期软件断点
+# 已把原指令换成 ebreak，无法再反汇编，只能按描述读寄存器/内存算目标。
+_CALLSITE_INDIRECT_DESC_CACHE: dict[tuple[str, int], tuple] = {}
+# 调用点 caller 名（所在函数）：装断点时已知，命中直接用，避免 f.pc() 慢查询。
+_CALLSITE_CALLER_CACHE: dict[tuple[str, int], str] = {}
+# 函数名缓存：(程序名, PC) -> 函数名。
+# K3 真板 JTAG 下 frame.name() 的符号查询很慢；同一调用点/同一 poll 入口
+# 的 PC 在循环与反复 poll 中重复出现，首次查询后直接复用。
+# 键含程序名：内核与用户程序可能同址不同名。只在解析成功时写入；
+# 符号文件重载/基址变化由 _cleanup_run_scoped() 清空。
+_FUNCTION_NAME_CACHE: dict[tuple[str, int], str] = {}
+_FN_CACHE_DIAG = {"hit": 0, "miss": 0, "logged": 0}  # 临时诊断：命中率与 PC 样本
 _ACTIVE_ROOTS = set()                # poll symbols we installed PollEntryBP for
 
 # whitelist: exact + prefix(*)
@@ -423,11 +462,51 @@ def _ensure_active_program() -> None:
 CALL_MNEMONIC_RE = re.compile(
     # x86 call/callq/callplt；RISC-V call 伪指令由 "call" 覆盖、jal（直接）、
     # jalr（间接，rd=zero 是 tail call 不记录；调试机实测格式 "jalr 874(ra)" /
-    # "jalr -774(ra)"，位移可为负故不能依赖尾部词边界）、压缩形式 c.jalr/c.j；
-    # AArch64 bl（直接）/blr（间接）
-    r"^\s*(?:call\w*|jalr\s+(?!zero\b)|jal\b|c\.jalr|c\.j\b|bl\b|blr\b)",
+    # "jalr -774(ra)"，位移可为负故不能依赖尾部词边界）、压缩形式 c.jalr；
+    # AArch64 bl（直接）/blr（间接）。
+    # 注意：c.j 是无条件跳转（不是调用），不能收。
+    r"^\s*(?:call\w*|jalr\s+(?!zero\b)|jal\b|c\.jalr|bl\b|blr\b)",
     re.IGNORECASE)
 HEX_ADDR_RE = re.compile(r"(0x[0-9a-fA-F]+)")
+AUIPC_ASM_RE = re.compile(
+    r"^\s*auipc\s+(\w+)\s*,\s*([-+]?(?:0x[0-9a-fA-F]+|\d+))\b",
+    re.IGNORECASE)
+
+
+def _parse_int_literal(s: str) -> int | None:
+    """解析反汇编里的立即数文本（十六进制/十进制/带符号）。"""
+    s = s.strip()
+    try:
+        return int(s, 0)
+    except ValueError:
+        try:
+            return int(s, 10)
+        except ValueError:
+            return None
+
+
+def _auipc_pc_disp_from_asm(asm: str) -> tuple[str, int] | None:
+    """解析 RISC-V auipc，返回 (目标寄存器, 相对 auipc PC 的字节位移)。
+
+    GDB / binutils 反汇编打印的是 20 位原始立即数域，不是左移后的值
+    （gdb-multiarch 15.1 与 riscv objdump 实测 "auipc a5,0x1"，目标 0x1000）。
+    因此这里补 <<12；该域 bit19 是符号位，需先做 20 位符号扩展，否则负的
+    高位偏移会被当成巨大正值（例如 0xffff0 应解释为 -0x10000）。
+    """
+    m = AUIPC_ASM_RE.match(asm)
+    if m is None:
+        return None
+    rd, imm_s = m.group(1), m.group(2)
+    imm = _parse_int_literal(imm_s)
+    if imm is None:
+        return None
+    if 0 <= imm < (1 << 20):
+        # 标准形态：20 位立即数域，bit19 为符号位
+        if imm & (1 << 19):
+            imm -= 1 << 20
+        return rd, imm << 12
+    # 防御：若某个版本反汇编器直接给出已左移的值，则不再重复左移
+    return rd, imm
 
 def _ptr_size() -> int:
     try:
@@ -473,8 +552,38 @@ def _current_pc() -> int:
     return int(gdb.parse_and_eval("$pc"))
 
 def _current_function_name() -> str:
+    """返回当前选中帧的函数名，按 (程序名, PC) 缓存。
+
+    frame.name() 在 K3 真板 JTAG 下是慢查询，但同一 PC（同一调用点、
+    同一 poll 入口）会随循环/重复命中反复出现，故缓存首次结果。
+    解析失败（符号尚未加载时 frame.name() 可能返回 None/空）返回
+    "<unknown>" 且不写缓存，避免把瞬时失败固化；符号重载/基址变化由
+    _cleanup_run_scoped() 清空整个缓存。
+    """
     f = gdb.selected_frame()
-    return f.name() or "<unknown>"
+    key = None
+    try:
+        key = (_normalize_program_name(_active_program or ""), int(f.pc()))
+        name = _FUNCTION_NAME_CACHE.get(key)
+        if name is not None:
+            _FN_CACHE_DIAG["hit"] += 1
+            if _FN_CACHE_DIAG["logged"] < 40:
+                _FN_CACHE_DIAG["logged"] += 1
+                _DIAG_LOG(f"[FN-CACHE] HIT key={key} name={name}")
+            return name
+    except Exception:
+        # 取 PC 失败时退化为不缓存，保持原有行为
+        key = None
+    _FN_CACHE_DIAG["miss"] += 1
+    name = f.name()
+    if _FN_CACHE_DIAG["logged"] < 40:
+        _FN_CACHE_DIAG["logged"] += 1
+        _DIAG_LOG(f"[FN-CACHE] MISS key={key} name={name} cache_size={len(_FUNCTION_NAME_CACHE)}")
+    if name:
+        if key is not None:
+            _FUNCTION_NAME_CACHE[key] = name
+        return name
+    return "<unknown>"
 
 def _normalize_addr(addr):
     try:
@@ -570,7 +679,14 @@ def _should_install_callsite(target_addr: int) -> bool:
             return True
     return False
 
-def _collect_call_sites() -> list[int]:
+def _collect_call_sites(program: str = "") -> list[tuple[int, int | None]]:
+    """扫描当前函数，返回 (调用点地址, 被调函数目标) 列表。
+
+    扫描期软件断点尚未写入，读到的是真实指令：直接调用和 RISC-V 紧邻的
+    auipc+jalr 调用对在此解析出目标并按白名单预过滤。真间接调用（vtable /
+    运算得到的函数指针）目标在寄存器里，装断点时未知，目标记为 None，
+    同时缓存操作数描述，交给命中时只读寄存器/内存计算。
+    """
     r = _function_range()
     if r is None:
         raise gdb.error("cannot get function range")
@@ -578,24 +694,72 @@ def _collect_call_sites() -> list[int]:
     arch = gdb.selected_frame().architecture()
     insns = arch.disassemble(start, end)
 
-    out = []
+    out: list[tuple[int, int | None]] = []
     seen = set()
-    for ins in insns:
-        asm = ins.get("asm", "").strip()
-        if not CALL_MNEMONIC_RE.match(asm):
-            continue
-        a = int(ins["addr"])
-        if a in seen:
-            continue
-        # 直接调用：安装时解析目标并按白名单/启发式过滤（与命中时判定一致）；
-        # 间接调用：目标在寄存器/内存槽，运行时才知道，全部照插。
-        target = _direct_call_target_from_asm(asm)
-        if target is not None and not _should_install_callsite(target):
-            continue
-        out.append(a)
-        seen.add(a)
+    desc_by_addr: dict[int, tuple] = {}
+    pending_auipc = None  # (auipc 地址, 目标寄存器, 字节位移)，用于配对紧邻的 jalr
 
-    return out[:MAX_CALLSITES_PER_FN]
+    for i, ins in enumerate(insns):
+        asm = ins.get("asm", "").strip()
+        a = int(ins["addr"])
+        # 指令长度由下一条指令地址推出（x86 RIP 相对间接调用的槽址需要）
+        next_addr = int(insns[i + 1]["addr"]) if i + 1 < len(insns) else None
+        insn_len = (next_addr - a) if next_addr is not None and next_addr > a else 0
+
+        auipc = _auipc_pc_disp_from_asm(asm)
+        if auipc is not None:
+            pending_auipc = (a, auipc[0], auipc[1])
+            continue
+
+        if CALL_MNEMONIC_RE.match(asm):
+            if a in seen:
+                pending_auipc = None
+                continue
+            # 直接调用：安装时解析目标并按白名单/启发式过滤（与命中时判定一致）。
+            target = _direct_call_target_from_asm(asm)
+            # RISC-V 调用几乎都是紧邻的 auipc+jalr 对（PC 相对间接调用）：
+            # 扫描期断点还没写入，此时配对能安全算出真实目标——目标公式
+            #   target = PC_auipc + (IMM_HI << 12) + jalr_off
+            # 要求 jalr 紧跟在 auipc 之后（相隔 4 字节）且基址寄存器一致。
+            if target is None and pending_auipc is not None:
+                pa_addr, pa_rd, pa_disp = pending_auipc
+                operands = _jalr_operands_from_asm(asm)
+                if (operands is not None
+                        and a == pa_addr + 4
+                        and operands[0] == pa_rd):
+                    target = _normalize_addr(pa_addr + pa_disp + operands[1])
+            if target is not None:
+                # 目标已知：按白名单/启发式预过滤，不在白名单的不装。
+                if not _should_install_callsite(target):
+                    pending_auipc = None
+                    continue
+            else:
+                # 真间接调用：目标运行时才确定（vtable 等），全部照插；
+                # 扫描期把操作数描述存下来，命中期只读寄存器/内存算目标。
+                desc = _indirect_call_desc_from_asm(asm, insn_len)
+                if desc is not None:
+                    desc_by_addr[a] = desc
+            out.append((a, target))
+            seen.add(a)
+
+        pending_auipc = None
+
+    out = out[:MAX_CALLSITES_PER_FN]
+    # 扫描结果写入缓存：直接调用目标供命中与 restore 复用；间接调用保存
+    # 操作数描述，并清掉同址旧值，避免换程序/重扫后误用上一次的结果。
+    for a, target in out:
+        key = (program, a)
+        if target is not None:
+            _CALLSITE_TARGET_CACHE[key] = target
+            _CALLSITE_INDIRECT_DESC_CACHE.pop(key, None)
+        else:
+            _CALLSITE_TARGET_CACHE.pop(key, None)
+            desc = desc_by_addr.get(a)
+            if desc is not None:
+                _CALLSITE_INDIRECT_DESC_CACHE[key] = desc
+            else:
+                _CALLSITE_INDIRECT_DESC_CACHE.pop(key, None)
+    return out
 
 def _current_asm() -> str:
     pc = _current_pc()
@@ -638,6 +802,64 @@ def _jalr_operands_from_asm(asm: str) -> tuple[str, int] | None:
     if m:
         return m.group(1), 0
 
+    return None
+
+def _indirect_call_desc_from_asm(asm: str, insn_len: int = 0) -> tuple | None:
+    """把间接调用指令解析成「命中时算目标」所需的最小操作数描述。
+
+    扫描期断点尚未写入，读到的是真实指令；命中期软件断点已把原指令换成
+    ebreak，无法再反汇编，只能按这里的描述读寄存器/内存。
+    描述形式：
+      ("reg",     寄存器, 位移)    目标 = reg + 位移         （RISC-V jalr / x86 *%reg / AArch64 blr）
+      ("mem_reg", 基址, 位移)      目标 = *(基址 + 位移)     （x86 call *disp(%reg)）
+      ("mem_rip", 槽偏移)          目标 = *(调用点 + 槽偏移) （x86 call *disp(%rip)）
+    None = 非间接调用或无法识别（保留旧兜底路径）。
+    """
+    s = asm.strip()
+
+    # RISC-V：jalr 各反汇编形态，目标 = 基址寄存器 + 位移
+    operands = _jalr_operands_from_asm(s)
+    if operands is not None:
+        reg, off = operands
+        return ("reg", reg, off)
+
+    # x86：call *disp(%rip) —— 目标在内存槽，槽址 = 调用点 + 指令长度 + 位移
+    m = re.search(r"call\w*\s+\*([-+0-9a-fx]*)\(\%rip\)", s, re.IGNORECASE)
+    if m:
+        disp = _parse_int_literal(m.group(1) or "0")
+        if disp is not None:
+            return ("mem_rip", (insn_len or 6) + disp)
+
+    # x86：call *%reg
+    m = re.search(r"call\w*\s+\*\%([a-z0-9]+)\b", s, re.IGNORECASE)
+    if m:
+        return ("reg", m.group(1), 0)
+
+    # x86：call *disp(%reg)
+    m = re.search(r"call\w*\s+\*([-+0-9a-fx]*)\(\%([a-z0-9]+)\)", s, re.IGNORECASE)
+    if m:
+        disp = _parse_int_literal(m.group(1) or "0")
+        if disp is not None:
+            return ("mem_reg", m.group(2), disp)
+
+    # AArch64：blr xN
+    m = re.match(r"blr\s+(\w+)", s, re.IGNORECASE)
+    if m:
+        return ("reg", m.group(1), 0)
+
+    return None
+
+def _resolve_indirect_target(desc: tuple | None, site_addr: int) -> int | None:
+    """命中期按扫描描述算间接调用目标：只读寄存器/内存，不做指令反汇编。"""
+    if not desc:
+        return None
+    kind = desc[0]
+    if kind == "reg":
+        return _normalize_addr(_reg_u64(desc[1]) + desc[2])
+    if kind == "mem_reg":
+        return _read_ptr(_normalize_addr(_reg_u64(desc[1]) + desc[2]))
+    if kind == "mem_rip":
+        return _read_ptr(_normalize_addr(site_addr + desc[1]))
     return None
 
 def _resolve_call_target_from_asm(asm: str) -> int | None:
@@ -1231,6 +1453,11 @@ def _cleanup_run_scoped():
     _CALLSITE_ADDRS_BY_FN.clear()
     _invalidate_whitelist_addrs()
 
+    # 函数名缓存按 (程序名, PC) 索引：符号文件重载或基址变化后同一 PC
+    # 可能对应不同函数，必须随 run-scoped 状态一起清空。
+    _FUNCTION_NAME_CACHE.clear()
+    _CALLSITE_CALLER_CACHE.clear()
+
     _TLS_STACK.clear()
     _CO_BY_KEY.clear()
     _CO_META.clear()
@@ -1366,21 +1593,41 @@ class PollEntryBP(gdb.Breakpoint):
         # Install call-site breakpoints once per function (per run)
         if fn not in _CALLSITE_INSTALLED_FOR_FN:
             try:
-                call_sites = _collect_call_sites()
+                call_sites = _collect_call_sites(self.program)
             except gdb.error as e:
                 if (not self.internal) or PRINT_INTERNAL_POLL_HITS:
                     _log_ard(f"[ARD]{indent} call-site scan failed: {e}")
+                _CALLSITE_INSTALLED_FOR_FN.add(fn)  # 标记已尝试，避免每次 poll 重复反汇编
                 _profile_section("poll_entry", "callsite_install", t_s)
                 return False
 
-            for a in call_sites:
-                CallSiteBP(a, program=self.program)
+            # 逐个创建调用点断点，捕获真实异常（诊断 K3 软件断点创建失败根因）。
+            # 首个失败即停：同因失败大概率全部失败，省时并拿到代表性异常。
+            installed_addrs = []
+            first_err = None
+            for a, target in call_sites:
+                try:
+                    CallSiteBP(a, program=self.program, pre_resolved_target=target, caller_name=fn)
+                    installed_addrs.append(a)
+                except Exception as e:
+                    first_err = e
+                    _DIAG_LOG(f"[DIAG] CallSiteBP create FAILED at {a:#x} for '{fn}': "
+                              f"{type(e).__name__}: {e}")
+                    break
 
+            # 无论成败都标记已处理，避免下次 poll 重复反汇编 + 重装。
             _CALLSITE_INSTALLED_FOR_FN.add(fn)
-            _CALLSITE_ADDRS_BY_FN[fn] = list(call_sites)
-            _DIAG_LOG(f"[DIAG] PollEntryBP.stop(): installed {len(call_sites)} CallSiteBPs for '{fn}'")
-            if (not self.internal) or PRINT_INTERNAL_POLL_HITS:
-                _log_ard(f"[ARD]{indent} call-sites: {len(call_sites)}")
+            _CALLSITE_ADDRS_BY_FN[fn] = installed_addrs  # 只存成功装上的地址，restore 不重装失败地址
+            if first_err is not None:
+                _DIAG_LOG(f"[DIAG] PollEntryBP.stop(): call-site install ABORTED for '{fn}' "
+                          f"({len(installed_addrs)}/{len(call_sites)} installed): "
+                          f"{type(first_err).__name__}: {first_err}")
+                if (not self.internal) or PRINT_INTERNAL_POLL_HITS:
+                    _log_ard(f"[ARD]{indent} call-site install failed: {first_err}")
+            else:
+                _DIAG_LOG(f"[DIAG] PollEntryBP.stop(): installed {len(installed_addrs)} CallSiteBPs for '{fn}'")
+                if (not self.internal) or PRINT_INTERNAL_POLL_HITS:
+                    _log_ard(f"[ARD]{indent} call-sites: {len(installed_addrs)}")
         else:
             _DIAG_LOG(f"[DIAG] PollEntryBP.stop(): SKIPPED call-site scan for '{fn}' - already in _CALLSITE_INSTALLED_FOR_FN")
 
@@ -1389,11 +1636,35 @@ class PollEntryBP(gdb.Breakpoint):
 
 
 class CallSiteBP(gdb.Breakpoint):
-    def __init__(self, addr: int, program: str = ""):
-        super().__init__(f"*{addr:#x}", type=gdb.BP_BREAKPOINT, internal=True)
+    def __init__(self, addr: int, program: str = "", pre_resolved_target: int | None = None, caller_name: str | None = None):
+        # GDB 按当前语言解析 *ADDR 表达式。Rust 语言下大 hex 地址（高位为 1）
+        # 被推断成 >8 字节整数，插断点报 "That operation is not available on
+        # integers of more than 8 bytes"。临时切 C 语言解析地址，建完恢复原语言。
+        # （C 风格强转在 Rust 上下文会报 No symbol 'unsigned'，故用语言切换。）
+        saved_lang = gdb.parameter("language")
+        gdb.execute("set language c", to_string=True)
+        try:
+            super().__init__(f"*{addr:#x}", type=gdb.BP_BREAKPOINT, internal=True)
+        finally:
+            gdb.execute("set language " + str(saved_lang), to_string=True)
         self.silent = True
         self.addr = addr
         self.program = program
+        # pre_resolved_target：装断点时已解析的目标（直接调用、auipc+jalr
+        # 调用对）；None 表示真间接调用（或 restore 未携带目标），命中时
+        # 按描述读寄存器/内存计算。restore 只按地址重装，此时从模块级缓存
+        # 补齐目标与操作数描述。
+        if pre_resolved_target is None:
+            pre_resolved_target = _CALLSITE_TARGET_CACHE.get((program, addr))
+        self.pre_resolved_target = pre_resolved_target
+        self.indirect_desc = _CALLSITE_INDIRECT_DESC_CACHE.get((program, addr))
+        # caller 名（所在函数）：装断点时传入并缓存；restore 未传入时从缓存补齐。
+        # 命中直接用，避免 _current_function_name() 里 f.pc() 的慢 JTAG 查询。
+        if caller_name is None:
+            caller_name = _CALLSITE_CALLER_CACHE.get((program, addr))
+        else:
+            _CALLSITE_CALLER_CACHE[(program, addr)] = caller_name
+        self.caller_name = caller_name
         _CREATED_BPS.append(self)
         _RUN_SCOPED_BPS.append(self)
 
@@ -1407,7 +1678,22 @@ class CallSiteBP(gdb.Breakpoint):
             pass
         if not _breakpoint_allowed(self.program):
             return False
-        target = _resolve_call_target_from_asm(_current_asm())
+        # 调用点目标：直接调用与 auipc+jalr 调用对在扫描期已解析；真间接
+        # 调用按扫描期保存的操作数描述，只读寄存器/内存计算。命中期不再
+        # 反汇编当前指令——软件断点已把原指令替换成 ebreak，反汇编必然
+        # 读到断点指令，解析不出真实目标。
+        target = self.pre_resolved_target
+        if target is None:
+            cache_key = (self.program, self.addr)
+            target = _CALLSITE_TARGET_CACHE.get(cache_key)
+            if target is None:
+                if self.indirect_desc is not None:
+                    target = _resolve_indirect_target(self.indirect_desc, self.addr)
+                else:
+                    # 兜底：无扫描描述（外部直接构造的 CallSiteBP）保留旧路径。
+                    target = _resolve_call_target_from_asm(_current_asm())
+                if target:
+                    _CALLSITE_TARGET_CACHE[cache_key] = target
         _profile_section("call_site", "asm+resolve", t_s)
         if not target:
             return False
@@ -1418,8 +1704,12 @@ class CallSiteBP(gdb.Breakpoint):
         if not callee:
             return False
 
-        caller = _current_function_name()
+        t_s = _profile_now()
+        caller = self.caller_name or _current_function_name()
+        _profile_section("call_site", "caller_fn_name", t_s)
+        t_s = _profile_now()
         cid, depth = _current_coro()
+        _profile_section("call_site", "caller_coro_ctx", t_s)
         indent = "  " * max(depth, 0)
         seq = _CO_POLL_SEQ.get(cid, 0) if cid else 0
 
@@ -1430,9 +1720,11 @@ class CallSiteBP(gdb.Breakpoint):
 
         _profile_section("call_site", "log_call", t_s)
 
+        t_s = _profile_now()
         if _is_pollish_name(callee) and callee not in _ACTIVE_ROOTS:
             _ACTIVE_ROOTS.add(callee)
             PollEntryBP(callee, poll_sym=callee, internal=True, temporary=False, program=self.program)
+        _profile_section("call_site", "auto_trace", t_s)
 
         return False
     
@@ -1461,7 +1753,7 @@ class ARDTraceCommand(gdb.Command):
             gdb.write(f"[ARD] warning: root not in whitelist: {sym}\n")
 
         _ACTIVE_ROOTS.add(sym)
-        PollEntryBP(sym, poll_sym=sym, internal=False, temporary=False)  # launch 模式：无程序归属，不门控
+        PollEntryBP(sym, poll_sym=sym, internal=True, temporary=False)  # 静默跟踪：不暂停用户，面板树由用户源码断点暂停时展示
         gdb.write(f"[ARD] trace root: {sym}\n")
 
 
@@ -1510,7 +1802,7 @@ class ARDTraceUserCrateCommand(gdb.Command):
             if sym in _ACTIVE_ROOTS:
                 continue
             _ACTIVE_ROOTS.add(sym)
-            PollEntryBP(sym, poll_sym=sym, internal=False, temporary=False, program=crate)
+            PollEntryBP(sym, poll_sym=sym, internal=True, temporary=False, program=crate)
             traced += 1
         gdb.write(
             f'[ARD] trace-user-crate {crate}: {traced} async symbols traced '
@@ -1642,7 +1934,18 @@ class ARDGetSnapshotCommand(gdb.Command):
         # stack; flag it so the panel notifies instead of rendering.
         if not stack:
             snapshot["no_async"] = True
-            gdb.write(json.dumps(snapshot) + "\n")
+            json_output = json.dumps(snapshot) + "\n"
+            gdb.write(json_output)
+            # 必须同样写文件：否则 DA 读到上一次会话残留的旧 snapshot，
+            # F5 新会话会渲染旧树（stale-tree bug）。
+            temp_dir = os.environ.get("ASYNC_RUST_DEBUGGER_TEMP_DIR")
+            if temp_dir:
+                snapshot_path = os.path.join(os.getcwd(), temp_dir, "ardb_snapshot.json")
+                try:
+                    with open(snapshot_path, "w", encoding="utf-8") as f:
+                        f.write(json_output)
+                except Exception:
+                    pass
             return
         
         # 1. Extract the shadow stack (traced coroutines and functions)
@@ -2409,6 +2712,10 @@ def install():
             pass
         try:
             gdb.events.new_objfile.connect(_on_new_objfile)
+        except Exception:
+            pass
+        try:
+            gdb.events.new_thread.connect(_on_new_thread)
         except Exception:
             pass
         _EVENTS_INSTALLED = True

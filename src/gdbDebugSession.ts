@@ -1323,7 +1323,7 @@ export class GDBDebugSession extends DebugSession {
             '-ex', 'set pagination off',
         ];
 
-        const env = { ...process.env, ASYNC_RUST_DEBUGGER_TEMP_DIR: this.tempDir };
+        const env = { ...process.env, ...(attachConfig?.env || {}), ASYNC_RUST_DEBUGGER_TEMP_DIR: this.tempDir };
 
         this.miDebugger = this.createMI2(gdbPath, gdbArgs, attachConfig?.debugger_args || [], env);
 
