@@ -4,13 +4,15 @@
   "description": "Debug adapter for async Rust code with async inspector panel",
   "version": "0.1.0",
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.90.0"
   },
   "categories": [
     "Debuggers"
   ],
   "activationEvents": [
-    "*"
+    "onDebugResolve:ardb",
+    "onView:ardbAsyncTreeView",
+    "onView:ardbAsyncTree"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -46,7 +48,12 @@
             }
           },
           "attach": {
-            "required": ["target", "cwd", "qemuPath", "qemuArgs"],
+            "required": [
+              "target",
+              "cwd",
+              "qemuPath",
+              "qemuArgs"
+            ],
             "properties": {
               "target": {
                 "type": "string",
@@ -109,12 +116,22 @@
               "kernel_memory_ranges": {
                 "type": "array",
                 "description": "Kernel address ranges as [start, end) hex string pairs",
-                "default": [["0xefffffffffffffff", "0xffffffffffffffff"]]
+                "default": [
+                  [
+                    "0xefffffffffffffff",
+                    "0xffffffffffffffff"
+                  ]
+                ]
               },
               "user_memory_ranges": {
                 "type": "array",
                 "description": "User address ranges as [start, end) hex string pairs",
-                "default": [["0x0000000000000000", "0xe000000000000000"]]
+                "default": [
+                  [
+                    "0x0000000000000000",
+                    "0xe000000000000000"
+                  ]
+                ]
               },
               "border_breakpoints": {
                 "type": "array",
@@ -155,8 +172,18 @@
             "executable": "${workspaceFolder}/os/target/riscv64gc-unknown-none-elf/release/os",
             "first_breakpoint_group": "kernel",
             "program_counter_id": 32,
-            "kernel_memory_ranges": [["0xefffffffffffffff", "0xffffffffffffffff"]],
-            "user_memory_ranges": [["0x0000000000000000", "0xe000000000000000"]]
+            "kernel_memory_ranges": [
+              [
+                "0xefffffffffffffff",
+                "0xffffffffffffffff"
+              ]
+            ],
+            "user_memory_ranges": [
+              [
+                "0x0000000000000000",
+                "0xe000000000000000"
+              ]
+            ]
           }
         ]
       }
@@ -191,6 +218,14 @@
       {
         "command": "ardb.removeAllCliBreakpoints",
         "title": "ARD: Remove All Breakpoints"
+      },
+      {
+        "command": "ardb.refreshSnapshot",
+        "title": "ARD: Refresh Snapshot"
+      },
+      {
+        "command": "ardb.exportSession",
+        "title": "ARD: Export Session (AI JSON)"
       }
     ],
     "menus": {
@@ -198,6 +233,23 @@
         {
           "command": "ardb.traceFunction",
           "when": "editorLangId == rust"
+        }
+      ]
+    },
+    "views": {
+      "ardb-inspector": [
+        {
+          "id": "ardbAsyncTree",
+          "name": "Logical Call Tree"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ardb-inspector",
+          "title": "Async Inspector",
+          "icon": "resources/ardb.svg"
         }
       ]
     }
@@ -209,10 +261,15 @@
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/vscode": "^1.80.0",
+    "@types/vscode": "^1.146.0",
     "typescript": "^5.0.0"
   },
   "dependencies": {
     "@vscode/debugadapter": "^1.50.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Circ-9/async-debug.git"
+  },
+  "publisher": "osdebugger"
 }

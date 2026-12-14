@@ -24,6 +24,13 @@ export interface IDebuggerBackend {
 // Accepts either a plain path string (backward compat) or an object with an optional textAddr.
 export type SymbolFileEntry = string | { path: string; textAddr?: string };
 
+// 活跃程序集合的差异插拔：只对"新活跃"插入、对"刚离开"移除（禁止全删全插）。
+export function computeActiveSetDiff(prev: Set<string>, next: Set<string>): { insert: string[]; remove: string[] } {
+	const insert = [...next].filter(p => !prev.has(p));
+	const remove = [...prev].filter(p => !next.has(p));
+	return { insert, remove };
+}
+
 export interface IBreakpointGroupsSession {
 	miDebugger: IDebuggerBackend;
 	filePathToBreakpointGroupNames: FunctionString;
@@ -35,6 +42,14 @@ export interface IBreakpointGroupsSession {
 	// Crates the user enabled via ardb-update-whitelist. Used to re-apply the
 	// user's selection after a group switch regenerates the whitelist.
 	getWhitelistEnabledCrates?(): string[];
+	// 白名单重建瘦身：组切换时据此决定是否跳过 gen→update→load→trace-user-crate 四连。
+	getWhitelistInitializedGroups?(): Set<string>;
+	markWhitelistGroupInitialized?(group: string): void;
+	isWhitelistDirty?(): boolean;
+	clearWhitelistDirty?(): void;
+	sendCliCommandAndGetOutput?(command: string): Promise<string>;
+	// 写 temp/ardb_ts_diag.log 的排障通道（多核/断点链路排查用）。
+	tsDiag?(msg: string): void;
 	// OS-mode profiling (experiment B), null when disabled.
 	osProfiler?: OsProfiler | null;
 }
@@ -134,13 +149,19 @@ class BreakpointGroup {
 
 // Manages breakpoint caching, switching symbol files, and breakpoint group transitions.
 export class BreakpointGroups {
+
 	protected groups: BreakpointGroup[];
 	protected currentBreakpointGroupName: string;
 	protected nextBreakpointGroup: string;
 	protected readonly session: IBreakpointGroupsSession;
+	// [ardb-kernel-trace-once] 内核组断点是否已装过（断点常驻，无需重装）
+	protected _kernelTraced: boolean = false;
 	// Tracks symbol files already loaded into GDB via add-symbol-file.
 	// We never unload them so that breakpoints from all groups stay active simultaneously.
 	private loadedSymbolFiles: Set<string> = new Set();
+	// [ardb-switch-throttle] 组切换节流：避免系统调用往返触发的切换风暴。
+	private _lastSwitchAt = new Map<string, number>();
+	private static readonly SWITCH_THROTTLE_MS = 300;
 	// Stores user_to_kernel function-based borders so they can be injected into user groups
 	// that are created after the borders are registered (e.g. on first setBreakpoints call).
 	private pendingUserToKernelFuncBorders: Border[] = [];
@@ -175,6 +196,21 @@ export class BreakpointGroups {
 	// cache the old group's breakpoints, clear them from GDB, unload old symbol files,
 	// load new symbol files, and restore new group's breakpoints.
 	public updateCurrentBreakpointGroup(updateTo: string, continueAfterUpdate: boolean = false) {
+		// [ardb-switch-throttle] 同一组在窗口内重复切换时直接跳过。
+		// 状态没变（断点仍在、白名单仍在），重建只会把四连反复打断。
+		const now = Date.now();
+		const last = this._lastSwitchAt.get(updateTo) ?? 0;
+		if (now - last < BreakpointGroups.SWITCH_THROTTLE_MS) {
+			// [ardb-switch-throttle] 同一目标组在窗口内重复要求切换：跳过整条重建链。
+			// 断点与白名单状态都还在，重建只会把四连反复打断。
+			this.session.tsDiag?.(`[ts-diag] switch-throttle: skip "${updateTo}" (${now - last}ms since last)`);
+			if (continueAfterUpdate) {
+				this.session.miDebugger.continue();
+			}
+			return;
+		}
+		this._lastSwitchAt.set(updateTo, now);
+
 		let newIndex = -1;
 		for (let i = 0; i < this.groups.length; i++) {
 			if (this.groups[i].name === updateTo) {
@@ -222,8 +258,10 @@ export class BreakpointGroups {
 		const newFuncBorders = (this.groups[newIndex].borders ?? []).filter(b => b.function !== undefined).map(b => b.function);
 		const newFuncHooks = [...this.groups[newIndex].hooks].filter(h => h.breakpoint.function !== undefined).map(h => h.breakpoint.function);
 		console.log('[ardb] ', `[DBG] switching to group "${newGroupName}": ${newBpCount} user BPs, func borders=[${newFuncBorders.join(', ')}], func hooks=[${newFuncHooks.join(', ')}]`);
+		this.session.tsDiag?.(`[ts-diag] switch-to group="${newGroupName}" newBpCount=${newBpCount} files=[${this.groups[newIndex].setBreakpointsArguments.map(a => a.source.path).join(', ')}]`);
 
-		// 1. Clear old group's breakpoints from GDB (parallel, order doesn't matter)
+		// [ardb-user-bp-resident-revert] 用户断点常驻的尝试已验证会让断点状态
+		// 错乱（重复装载 / 位置不同步），回退到每次切组完整清→装的原有行为。
 		const clearOldPromises = this.groups[oldIndex].setBreakpointsArguments.map(
 			(e) => this.session.miDebugger.clearBreakPoints(e.source.path)
 		);
@@ -247,38 +285,31 @@ export class BreakpointGroups {
 		// (break-delete by function name is not supported by GDB, and the stored
 		// gdbNumber was reset before the delete could run).
 
-		// 2. Unload old symbol files, load new symbol files — must complete before
-		//    re-inserting breakpoints so GDB can resolve source locations correctly.
-		//
-		//    Only manage files that were loaded via addSymbolFile (tracked in
-		//    loadedSymbolFiles). The primary executable loaded by GDB's
-		//    file-exec-and-symbols is NOT tracked and should never be removed.
-		const oldSymbolFiles: SymbolFileEntry[] = eval(this.session.breakpointGroupNameToDebugFilePaths)(oldGroupName);
-		const newSymbolFiles: SymbolFileEntry[] = eval(this.session.breakpointGroupNameToDebugFilePaths)(newGroupName);
+		// 2. Symbol files are resident: loaded once on first need, never removed.
+		//    （符号常驻——每文件仅首次需要时 addSymbolFile 一次，永不 remove。）
+		// [ardb-symbol-load] 解析失败要能被看见：此前 launch.json 的 eval 在扩展
+		// 进程内返回空时，四连和符号加载都会被静默跳过。
+		let newSymbolFiles: SymbolFileEntry[] = [];
+		try {
+			const resolved = eval(this.session.breakpointGroupNameToDebugFilePaths)(newGroupName);
+			newSymbolFiles = Array.isArray(resolved) ? resolved : [];
+		} catch (e: any) {
+			this.session.showInformationMessage(`[DIAG] symbol-resolve failed for ${newGroupName}: ${e?.message ?? e}`);
+		}
+		this.session.showInformationMessage(
+			`[DIAG] symbol-resolve ${newGroupName}: ${JSON.stringify(newSymbolFiles)}`);
 
 		const toPath = (e: SymbolFileEntry) => typeof e === 'string' ? e : e.path;
 		const toTextAddr = (e: SymbolFileEntry) => typeof e === 'string' ? undefined : e.textAddr;
 
-		// Only remove files we previously loaded via addSymbolFile.
-		// The primary executable (kernel ELF, loaded via file-exec-and-symbols)
-		// is never in loadedSymbolFiles and thus never touched.
-		const filesToRemove = oldSymbolFiles.map(toPath).filter(p => this.loadedSymbolFiles.has(p));
+		// [ardb-load-once] 必须跳过重复加载。
+		// 重复 add-symbol-file 会让 GDB 触发 new_objfile 事件，进而清空所有
+		// 已装断点（含 prewarm 装好的 PollEntryBP），于是 Poll 永远是 0。
 		const filesToAdd = newSymbolFiles.filter(e => !this.loadedSymbolFiles.has(toPath(e)));
 
 		return Promise.all([...clearOldPromises, ...clearOldFuncBorderPromises])
 			.then(() => {
 				this.session.osProfiler?.markStep(profCtx, 'clear_bps');
-				return Promise.all(filesToRemove.map(p =>
-					this.session.miDebugger.removeSymbolFile(p).then(() => {
-						this.loadedSymbolFiles.delete(p);
-					}).catch(err => {
-						console.error('[ardb] removeSymbolFile failed:', err);
-						this.loadedSymbolFiles.delete(p);  // remove from tracking even on failure
-					})
-				));
-			})
-			.then(() => {
-				this.session.osProfiler?.markStep(profCtx, 'unload_symbols');
 				return Promise.all(filesToAdd.map(f =>
 					this.session.miDebugger.addSymbolFile(toPath(f), toTextAddr(f)).then((ok) => {
 						if (ok) this.loadedSymbolFiles.add(toPath(f));
@@ -303,7 +334,10 @@ export class BreakpointGroups {
 									logMessage: brk.logMessage
 								});
 							});
-							return Promise.all(all);
+							return Promise.all(all).then(results => {
+								this.session.tsDiag?.(`[ts-diag] reinsert file="${path}" results=[${results.map(([ok, brk]) => `${ok ? 'OK' : (brk?.id ? 'PENDING' : 'FAIL')}#${brk?.id ?? '?'}`).join(', ')}]`);
+								return results;
+							});
 						},
 						(_msg) => [] as Array<[boolean, Breakpoint]>
 					);
@@ -331,41 +365,108 @@ export class BreakpointGroups {
 				this.session.onBreakpointsRestored(flat);
 
 				// 5. Restore async trace state for the new group.
+				// 缺 sendCliCommandAndGetOutput 的旧式 session 退回 sendCliCommand
+				// （命令必须照发，仅拿不到输出——restoreOk 判为失败走自愈链条）。
+				const send = (cmd: string): Promise<string> =>
+					this.session.sendCliCommandAndGetOutput
+						? this.session.sendCliCommandAndGetOutput(cmd)
+						: this.session.miDebugger.sendCliCommand(cmd).then(() => '').catch(() => '');
 				this.session.showInformationMessage(`[DIAG] restoring trace state for '${newGroupName}'...`);
-				return this.session.miDebugger.sendCliCommand(
-					`ardb-restore-trace-state ${newGroupName}`
-				).catch(() => { /* best-effort */ })
-				.then(() => {
+				return send(`ardb-restore-trace-state ${newGroupName}`).catch(() => '')
+				.then((restoreOut): any => {   // [ardb-then-any-fix] 该回调内部分支返回 string/Promise<string>/无值混用，显式放宽为 any
 					this.session.osProfiler?.markStep(profCtx, 'restore_state');
-					// 5.5 Only when NEW symbol files were loaded (switching TO a user
-					//     group) does the whitelist need regeneration: `info functions`
-					//     now includes the user-space symbols that were missing when the
-					//     whitelist was first generated. Switching back to the kernel
-					//     group loads no new files, so we skip this entirely.
-					if (filesToAdd.length === 0) {
-						return;
-					}
-					this.session.showInformationMessage(`[DIAG] regenerating whitelist (user symbols loaded)...`);
-					return this.session.miDebugger.sendCliCommand('ardb-gen-whitelist').catch(() => { /* best-effort */ })
-						.then(() => {
-							const crates = [...(this.session.getWhitelistEnabledCrates?.() ?? [])];
-							if (newGroupName && !crates.includes(newGroupName)) {
-								crates.push(newGroupName);
-							}
-							const payload = JSON.stringify({ enabled_crates: crates });
-							return this.session.miDebugger.sendCliCommand(
-								`ardb-update-whitelist ${payload}`
-							).catch(() => { /* best-effort */ });
-						})
-						.then(() => this.session.miDebugger.sendCliCommand('ardb-load-whitelist').catch(() => { /* best-effort */ }))
-						.then(() => {
-							// Auto-trace the user crate's async symbols so user-space
-							// coroutines enter the shadow stack; ardb-get-snapshot then
-							// appends the kernel frames via the physical stack tail.
-							return this.session.miDebugger.sendCliCommand(
-								`ardb-trace-user-crate ${newGroupName}`
-							).catch(() => { /* best-effort */ });
+					// 5.5 白名单重建四连只在「首次进入该用户组」或「用户在 UI 改过
+					//     enabled crates（dirty）」时执行；后续切回依赖 restore-trace-state
+					//     已恢复的白名单与入口断点，整条链跳过。
+					// 用户组探测器：符号常驻后 filesToAdd 仅首次非空，改用
+					// "该组是否配置了符号文件"判断是否用户组（内核组无文件）。
+					if (newSymbolFiles.length === 0) {
+						// [ardb-kernel-trace-once] 内核断点只在首次进入内核组时装一次。
+						// 原实现每次切到内核组都重新 trace 所有内核 crate，
+						// 实测切组 679 次 × 163 个断点 ≈ 11 万次操作，
+						// 直接导致每次停止要等很久。
+						// 断点装好后常驻（program="" 不受组切换影响），无需重装。
+						if (this._kernelTraced) {
+							// [ardb-kernel-trace-once-fix] 返回值类型需与后续 then 链一致（string）
+							this.session.tsDiag?.('[ts-diag] kernel-group trace: skipped (already traced)');
+							return Promise.resolve('skipped') as Promise<string>;
+						}
+						// [ardb-kernel-group-trace] 内核组没有符号文件，但仍需装
+						// poll 断点——否则切到内核组时 newBpCount=0，等于空切一趟。
+						// 对已启用的内核 crate 逐个 trace，装完后内核组也有断点。
+						// 内核组只 trace 内核 crate：排除已加载的用户符号文件对应的
+						// 程序名（用户 crate 在内核组里没有符号，trace 也无意义）。
+						const enabled = this.session.getWhitelistEnabledCrates?.() ?? [];
+						const userPrograms = new Set<string>();
+						for (const arg of this.groups[newIndex].setBreakpointsArguments ?? []) {
+							const base = (arg.source.path || '').split('/').pop() || '';
+							if (base) { userPrograms.add(base); }
+						}
+						for (const oldArg of this.groups[oldIndex].setBreakpointsArguments ?? []) {
+							const base = (oldArg.source.path || '').split('/').pop() || '';
+							if (base) { userPrograms.add(base); }
+						}
+						// [ardb-kernel-hot-syscall] 内核组默认追踪热点 syscall 函数。
+						// 验证过：pipetest 运行期间内核侧活跃的异步协程就是
+						// syscall 处理链；整 crate 80 个断点太慢，精选 4 个即可。
+						const kernelCrates = enabled.filter(c => !userPrograms.has(c));
+						let chain = Promise.resolve('');
+						for (const crate of kernelCrates) {
+							chain = chain.then(() =>
+								this.session.sendCliCommandAndGetOutput?.(
+									`ardb-trace-user-crate ${crate}`) ?? Promise.resolve(''));
+						}
+						// [ardb-kernel-min-stop] 内核组统一装"最小停靠点"：
+						// 只装 handle_syscall 一个断点且只停一次。
+						// 手动勾 syscall 会装 80 符号 × 48 实例 = 3840 个断点，必然风暴。
+						chain = chain.then(() =>
+							this.session.sendCliCommandAndGetOutput?.(
+								'ardb-trace-syscall-hot') ?? Promise.resolve(''));
+						// [ardb-kernel-trace-void-fix] then 回调需返回 string，
+						// 否则整条链被推断成 Promise<void>，与上面的
+						// Promise.resolve('skipped') 分支类型冲突。
+						return chain.then((lastOut: string) => {
+							this._kernelTraced = true;
+							this.session.tsDiag?.(
+								`[ts-diag] kernel-group trace: DONE crates=[${kernelCrates.join(',')}] hot -> ${String(lastOut).trim().slice(0, 140)}`);
+							return String(lastOut ?? '');
 						});
+					}
+					const firstEnter = !this.session.getWhitelistInitializedGroups?.().has(newGroupName);
+					const dirty = this.session.isWhitelistDirty?.() ?? false;
+					// restore 未成功（saved state 缺失）时不能跳过四连：否则该组的
+					// 白名单/入口断点会永久丢失（旧行为靠每次四连自愈）。此时重跑
+					// 链条自愈，标记保持幂等。
+					const restoreOk = restoreOut.includes('[ARD] restored trace state');
+					if (!firstEnter && !dirty && restoreOk) {
+						return '';
+					}
+					this.session.showInformationMessage(`[DIAG] whitelist rebuild (first=${firstEnter}, dirty=${dirty}, restoreOk=${restoreOk})...`);
+					return (async () => {
+						const outputs: string[] = [];
+						if (firstEnter) {
+							outputs.push(await send('ardb-gen-whitelist'));
+						}
+						const crates = [...(this.session.getWhitelistEnabledCrates?.() ?? [])];
+						if (newGroupName && !crates.includes(newGroupName)) {
+							crates.push(newGroupName);
+						}
+						const payload = JSON.stringify({ enabled_crates: crates });
+						outputs.push(await send(`ardb-update-whitelist ${payload}`));
+						outputs.push(await send('ardb-load-whitelist'));
+						outputs.push(await send(`ardb-trace-user-crate ${newGroupName}`));
+
+						// 全部成功标志齐了才标记初始化/清 dirty；任一步失败则不标记，
+						// 下一次切换重试整条链。
+						const all = outputs.join('\n');
+						const genOk = !firstEnter || all.includes('[ARD] wrote grouped whitelist:') || all.includes('[ARD] whitelist cache hit');
+						const updateOk = all.includes('[ARD] whitelist updated:');
+						const traceOk = all.includes('[ARD] trace-user-crate ');
+						if (genOk && updateOk && traceOk) {
+							this.session.markWhitelistGroupInitialized?.(newGroupName);
+							this.session.clearWhitelistDirty?.();
+						}
+					})().catch(() => { /* best-effort：失败不标记，下次切换重试 */ });
 				});
 			})
 			.then(() => {
@@ -389,6 +490,13 @@ export class BreakpointGroups {
 
 	// there should NOT be a `setCurrentBreakpointGroupName()` because changing the name also
 	// requires changing the breakpoint group itself — that's what `updateCurrentBreakpointGroup()` does.
+	// 程序名 -> 断点组名映射（缺省同名；将来程序名与组名不一致时用此映射）。
+	private programToGroup: Map<string, string> = new Map();
+
+	public programToGroupName(p: string): string {
+		return this.programToGroup.get(p) ?? p;
+	}
+
 	public getCurrentBreakpointGroupName(): string {
 		return this.currentBreakpointGroupName;
 	}
@@ -412,6 +520,11 @@ export class BreakpointGroups {
 			}
 		}
 		return undefined;
+	}
+
+	// [ardb-prewarm-register] 供外部（debug-ready 的预加载）登记已加载的符号文件。
+	public markSymbolLoaded(filePath: string): void {
+		this.loadedSymbolFiles.add(filePath);
 	}
 
 	public getNextBreakpointGroup(): string {

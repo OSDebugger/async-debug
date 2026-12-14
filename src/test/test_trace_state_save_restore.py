@@ -32,6 +32,11 @@ def test_save_restore_whitelist():
 
     label = "__test_save_restore__"
 
+    # Start from a clean program/PID context so this test is independent of
+    # earlier GDB source-file tests in the same process.
+    mod._activate_program(label)
+    mod._ACTIVE_ROOTS.clear()
+
     # Seed whitelist with known values.
     mod._WHITELIST_EXACT = {"test::fn_a", "test::fn_b"}
     mod._WHITELIST_PREFIX = ["test::pre_"]
@@ -145,6 +150,8 @@ def test_unknown_state_labels():
     if mod is None:
         return False
     label = "__test_pop_behavior__"
+    # 新语义（桶快照）：先激活 label 桶再写入状态，save 序列化的才是该桶
+    mod._activate_program(label)
     mod._WHITELIST_EXACT = {"pop_test"}
     mod._WHITELIST_PREFIX = None
     mod._ACTIVE_ROOTS.clear()

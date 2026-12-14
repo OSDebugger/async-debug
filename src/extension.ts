@@ -2,9 +2,11 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ARDDebugAdapterFactory } from './debugAdapter';
 import { AsyncInspectorPanel } from './webview/asyncInspectorPanel';
+import { AsyncTreeDataProvider } from './webview/asyncSidebarTree';
 import { Border } from './breakpointGroups';
 
 let inspectorPanel: AsyncInspectorPanel | undefined;
+let sidebarTreeProvider: AsyncTreeDataProvider | undefined; // [ardb-sidebar-tree]
 let whitelistWatcher: vscode.FileSystemWatcher | undefined;
 
 // Substitute common VS Code variables in a string from launch.json.
@@ -29,6 +31,19 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Register DebugAdapterTracker EARLY — before any session starts —
     // so that stopped events from the very first session are captured.
+
+    // [ardb-sidebar-tree] 侧边栏精简视图（方案 §6）。
+    // 用 TreeDataProvider 而非 WebviewViewProvider：后者在本环境注册成功
+    // 但 resolveWebviewView 从不被调用，视图始终提示“没有可提供视图数据”。
+    sidebarTreeProvider = new AsyncTreeDataProvider();
+    try {
+        const treeReg = vscode.window.registerTreeDataProvider(
+            AsyncTreeDataProvider.viewType, sidebarTreeProvider);
+        context.subscriptions.push(treeReg);
+    } catch (e: any) {
+        // 注册失败不影响其余功能，仅忽略
+        console.error('[ardb] registerTreeDataProvider failed:', e);
+    }
     const trackerDisposable = vscode.debug.registerDebugAdapterTrackerFactory('ardb', {
         createDebugAdapterTracker: (_session: vscode.DebugSession) => {
             return {
@@ -37,6 +52,13 @@ export function activate(context: vscode.ExtensionContext) {
                         if (inspectorPanel) {
                             inspectorPanel.onDebugStopped(_session, message.body);
                         }
+                        // [ardb-sidebar-tree] 稍等快照落盘后刷新侧边栏
+                        setTimeout(() => {
+                            const ws = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+                            if (ws && sidebarTreeProvider) {
+                                sidebarTreeProvider.update(path.join(ws, 'temp', 'ardb_snapshot.json'));
+                            }
+                        }, 800);
                     }
                     if (message.type === 'event' && message.event === 'showInformationMessage') {
                         vscode.window.showInformationMessage(message.body);
@@ -50,6 +72,7 @@ export function activate(context: vscode.ExtensionContext) {
     });
     context.subscriptions.push(trackerDisposable);
 
+
     // Register command to open async inspector
     const openInspectorCommand = vscode.commands.registerCommand('ardb.openInspector', () => {
         if (!inspectorPanel) {
@@ -60,6 +83,79 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     // Register command to trace function from editor
+    // [ardb-refresh-snapshot-cmd] Manual escape hatch for snapshots. The toolbar
+    // button was removed because snapshots refresh automatically on every stop;
+    // this stays for the stops that are consumed silently (border single-stepping).
+    const refreshSnapshotCommand = vscode.commands.registerCommand('ardb.refreshSnapshot', async () => {
+        if (!inspectorPanel) {
+            inspectorPanel = AsyncInspectorPanel.createOrShow(context.extensionUri);
+        } else {
+            inspectorPanel.reveal();
+        }
+        await inspectorPanel.refreshSnapshot();
+    });
+
+    // [ardb-export-cmd] 把当前调试会话的全部快照导出为 AI 可读的 JSON
+    const exportSessionCommand = vscode.commands.registerCommand('ardb.exportSession', async () => {
+        const debugSession = vscode.debug.activeDebugSession;
+        if (!debugSession || debugSession.type !== 'ardb') {
+            vscode.window.showWarningMessage('No active ARD debug session');
+            return;
+        }
+        // [ardb-export-fix3] 默认路径放到工作区的 temp/ 下（原来 Uri.file('...')
+        // 会被解析成根目录 /ardb_session.json，没有写权限）
+        const ws = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const defaultUri = ws
+            ? vscode.Uri.joinPath(ws, 'temp', 'ardb_session.json')
+            : vscode.Uri.file('ardb_session.json');
+        const target = await vscode.window.showSaveDialog({
+            filters: { 'JSON': ['json'] },
+            saveLabel: 'Export Session',
+            defaultUri,
+        });
+        if (!target) {
+            return;
+        }
+        try {
+            const resp: any = await debugSession.customRequest('ardbExportSession', {
+                path: target.fsPath,
+            });
+            if (resp?.ok) {
+                // [ardb-clipboard] 导出成功后把内容放进剪贴板。
+                // 面板与 AI 助手之间没有直连通道，最稳的桥是剪贴板：
+                // 用户切到 Chat 里 Ctrl+V 就能把整条链路贴进去，
+                // 不需要先去文件树里找那个 JSON。
+                // 大文件塞进剪贴板会让 Chat 输入框卡顿，所以设上限，
+                // 超限时仍保留文件，只提示用户引用文件。
+                let copied = false;
+                try {
+                    const raw = await vscode.workspace.fs.readFile(target);
+                    const text = Buffer.from(raw).toString('utf8');
+                    if (text.length <= 512 * 1024) {
+                        await vscode.env.clipboard.writeText(text);
+                        copied = true;
+                    }
+                } catch {
+                    // 复制失败不影响导出结果，忽略
+                }
+                const msg = copied
+                    ? `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots) — copied to clipboard, paste into Chat`
+                    : `Session exported: ${target.fsPath} (${resp.snapshots ?? 0} snapshots)`;
+                const open = await vscode.window.showInformationMessage(
+                    msg, 'Open', 'Reveal');
+                if (open === 'Open') {
+                    await vscode.window.showTextDocument(target);
+                } else if (open === 'Reveal') {
+                    await vscode.commands.executeCommand('revealFileInOS', target);
+                }
+            } else {
+                vscode.window.showErrorMessage(`Export failed: ${resp?.error ?? 'unknown'}`);
+            }
+        } catch (e: any) {
+            vscode.window.showErrorMessage(`Export failed: ${e?.message ?? e}`);
+        }
+    });
+
     const traceFunctionCommand = vscode.commands.registerCommand('ardb.traceFunction', async () => {
         const editor = vscode.window.activeTextEditor;
         if (!editor) {
@@ -185,6 +281,8 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         openInspectorCommand,
+        refreshSnapshotCommand,
+        exportSessionCommand,
         traceFunctionCommand,
         setBorderBreakpointsCmd,
         setHookBreakpointsCmd,

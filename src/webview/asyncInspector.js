@@ -1,3 +1,4 @@
+// [ardb-ui-v2] front-end changes applied
 (function() {
     const vscode = acquireVsCodeApi();
     let treeData = window.treeData || [];
@@ -9,6 +10,9 @@
 
     // Trace root state (仅展示当前已 trace 的函数)
     let traceRoots = [];
+
+    // [ardb-sync-collapse] 被用户展开的同步帧折叠块（key → true）
+    const expandedCollapse = new Set();
 
     // Flat candidates fallback
     let candidates = [];
@@ -35,9 +39,17 @@
             vscode.postMessage({ command: 'genWhitelist' });
         });
 
-        document.getElementById('snapshotBtn').addEventListener('click', () => {
-            vscode.postMessage({ command: 'snapshot' });
-        });
+        // [ardb-export-button-js] 导出本次会话的逻辑执行流为 JSON
+        const exportBtn = document.getElementById('exportBtn');
+        if (exportBtn) {
+            exportBtn.addEventListener('click', () => {
+                vscode.postMessage({ command: 'exportSession' });
+            });
+        }
+
+        // [ardb-ui-v2] Snapshot button removed: snapshots refresh automatically on
+        // every debug stop. Manual refresh stays available via the command palette
+        // ("ARD: Refresh Snapshot").
     }
 
     // -----------------------------------------------------------------------
@@ -53,10 +65,83 @@
             return;
         }
 
+        // [ardb-proc-group] 按进程分组渲染。
+        // 根节点各自带 pid；同一 pid 下的根节点归到同一个进程组。
+        // pid 缺失时（后端未提供/物理栈回退）归入 pid=0 组，显示为 "kernel"。
+        const groups = new Map();
         roots.forEach(root => {
-            const rootElement = createTreeNode(root, 0);
-            container.appendChild(rootElement);
+            const pid = (root.pid !== undefined && root.pid !== null) ? root.pid : 0;
+            if (!groups.has(pid)) {
+                groups.set(pid, {
+                    pid,
+                    name: root.process_name || '',
+                    roots: [],
+                });
+            }
+            groups.get(pid).roots.push(root);
         });
+
+        const sorted = Array.from(groups.values()).sort((a, b) => {
+            // kernel (0) 放最后，其余按 pid 升序
+            if (a.pid === 0) return 1;
+            if (b.pid === 0) return -1;
+            return a.pid - b.pid;
+        });
+
+        sorted.forEach(g => {
+            container.appendChild(createProcessGroup(g));
+        });
+    }
+
+    /**
+     * [ardb-proc-group] 一个进程的标题行 + 其下所有树的容器。
+     * 进程名优先；没有名字时显示 "进程 #pid"；pid=0 固定显示 kernel。
+     */
+    function createProcessGroup(group) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'proc-group';
+
+        // ---- header ----
+        const header = document.createElement('div');
+        header.className = 'proc-header';
+
+        const caret = document.createElement('span');
+        caret.className = 'proc-caret';
+        caret.textContent = '\u25be';   // ▾
+
+        const label = document.createElement('span');
+        label.className = 'proc-label';
+        const name = group.pid === 0
+            ? 'kernel'
+            : (group.name || `\u8fdb\u7a0b #${group.pid}`);
+        label.textContent = name;
+
+        const count = document.createElement('span');
+        count.className = 'proc-count';
+        count.textContent = `${group.roots.length}  \u6761\u94fe`;
+
+        header.appendChild(caret);
+        header.appendChild(label);
+        header.appendChild(count);
+        wrapper.appendChild(header);
+
+        // ---- body ----
+        const body = document.createElement('div');
+        body.className = 'proc-body';
+        group.roots.forEach(root => {
+            body.appendChild(createTreeNode(root, 0));
+        });
+        wrapper.appendChild(body);
+
+        // 折叠/展开
+        header.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const collapsed = body.style.display === 'none';
+            body.style.display = collapsed ? '' : 'none';
+            caret.textContent = collapsed ? '\u25be' : '\u25b8';
+        });
+
+        return wrapper;
     }
 
     function createTreeNode(node, depth) {
@@ -71,6 +156,11 @@
         typeBadge.className = 'node-type';
         typeBadge.textContent = node.type === 'async' ? 'ASYNC' : 'SYNC';
         typeBadge.style.color = node.type === 'async' ? '#ff6b6b' : '#51cf66';
+
+        // [ardb-seen-coros-3] 已结束的协程：半透明 + 斜体 + 后缀
+        if (node.ended) {
+            div.classList.add('node-ended');
+        }
 
         // Kernel / User space badge
         const spaceBadge = document.createElement('span');
@@ -96,10 +186,36 @@
 
         const meta = document.createElement('div');
         meta.className = 'node-meta';
+        // [ardb-ui-v2] Current core only (never a cross-snapshot collected set:
+        // a snapshot only contains the selected thread, so a set would be partial).
+        const coreTag = (node.thread_id !== undefined && node.thread_id !== null)
+            ? ` | #${node.thread_id}` : '';
+        // [ardb-task-ptr-frontend] 方案 §7.3：task 指针是协程的一等身份。
+        // 有 task_ptr 时先显示它，cid 退为辅助信息放在后面。
+        const taskTag = node.task_ptr ? `Task: ${node.task_ptr}` : '';
         if (node.type === 'async') {
-            meta.textContent = `CID: ${node.cid} | Poll: ${node.poll} | State: ${node.state}`;
+            const parts = [];
+            if (taskTag) { parts.push(taskTag); }
+            parts.push(`CID: ${node.cid}`);
+            parts.push(`Poll: ${node.poll}`);
+            parts.push(`State: ${node.state}`);
+            meta.textContent = parts.join(' | ') + coreTag;
         } else {
-            meta.textContent = `Addr: ${node.addr}`;
+            const parts = [];
+            if (taskTag) { parts.push(taskTag); }
+            parts.push(`Addr: ${node.addr}`);
+            meta.textContent = parts.join(' | ') + coreTag;
+        }
+        // [ardb-ui-v2] Source location stays as text info; no click-to-jump
+        // (for async nodes info-line yields the function's definition line, not
+        // the current execution line, so jumping there has little value).
+        if (node.file) {
+            const fileLine = node.line ? `${node.file}:${node.line}` : node.file;
+            const loc = document.createElement('div');
+            loc.className = 'node-meta node-loc';
+            loc.textContent = fileLine;
+            loc.style.opacity = '0.75';
+            info.appendChild(loc);
         }
 
         info.appendChild(func);
@@ -110,23 +226,92 @@
         div.appendChild(content);
 
         // Add click handler
+        // [ardb-ui-v2] Selecting a node only highlights it; it no longer triggers a
+        // source jump (see the note above about async info-line semantics).
         div.addEventListener('click', (e) => {
             e.stopPropagation();
             selectNode(node.cid);
-            vscode.postMessage({ command: 'selectNode', cid: node.cid });
+            vscode.postMessage({
+                command: 'selectNode',
+                cid: node.cid,
+                task_ptr: node.task_ptr,
+                func: node.func,
+                addr: node.addr,
+            });
         });
 
-        // Render children
+        // [ardb-sync-collapse] 渲染子节点，连续 sync 段做折叠
         if (node.children && node.children.length > 0) {
             const childrenContainer = document.createElement('div');
             childrenContainer.className = 'node-children';
-            node.children.forEach(child => {
-                childrenContainer.appendChild(createTreeNode(child, depth + 1));
-            });
+            renderChildrenCollapsed(childrenContainer, node, depth);
             div.appendChild(childrenContainer);
         }
 
         return div;
+    }
+
+    /**
+     * [ardb-sync-collapse] 渲染子节点，把连续的同类型（sync）段收拢。
+     *
+     * 规则：连续 sync 子节点 > 3 个时，保留首尾各 1 个，
+     * 中间折叠为一行摘要，点击展开。异步节点不折叠。
+     */
+    function renderChildrenCollapsed(container, node, depth) {
+        const kids = node.children || [];
+        const COLLAPSE_THRESHOLD = 3;
+        let i = 0;
+        while (i < kids.length) {
+            const child = kids[i];
+            if (child.type !== 'sync') {
+                container.appendChild(createTreeNode(child, depth + 1));
+                i++;
+                continue;
+            }
+            // 找连续 sync 段的终点
+            let j = i;
+            while (j < kids.length && kids[j].type === 'sync') j++;
+            const runLen = j - i;
+            if (runLen <= COLLAPSE_THRESHOLD) {
+                for (let k = i; k < j; k++) {
+                    container.appendChild(createTreeNode(kids[k], depth + 1));
+                }
+                i = j;
+                continue;
+            }
+            // 首
+            container.appendChild(createTreeNode(kids[i], depth + 1));
+            // 中间
+            const hidden = kids.slice(i + 1, j - 1);
+            const key = (node.cid ?? -1) + ':' + i + ':' + j;
+            if (expandedCollapse.has(key)) {
+                hidden.forEach(c => container.appendChild(createTreeNode(c, depth + 1)));
+            } else {
+                container.appendChild(createCollapseRow(hidden.length, key, depth + 1));
+            }
+            // 尾
+            container.appendChild(createTreeNode(kids[j - 1], depth + 1));
+            i = j;
+        }
+    }
+
+    /**
+     * [ardb-sync-collapse] 折叠摘要行：不参与选中高亮，点击展开。
+     */
+    function createCollapseRow(count, key, depth) {
+        const row = document.createElement('div');
+        row.className = 'tree-node collapse-row';
+        row.style.marginLeft = `${depth * 20}px`;
+        const label = document.createElement('span');
+        label.className = 'collapse-label';
+        label.textContent = `+${count} \u4e2a\u540c\u6b65\u5e27`;
+        row.appendChild(label);
+        row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            expandedCollapse.add(key);
+            renderTree(treeData);
+        });
+        return row;
     }
 
     function selectNode(cid) {
@@ -147,7 +332,7 @@
         if (!display) return;
 
         if (traceRoots.length === 0) {
-            display.textContent = 'No trace root set. Use "Trace" button in whitelist to set.';
+            display.textContent = 'Optional. Coroutines are traced automatically; setting a root only narrows the view.';
             return;
         }
 
@@ -212,9 +397,12 @@
         applyBtn.className = 'btn apply-btn';
         applyBtn.textContent = 'Apply Whitelist';
         applyBtn.addEventListener('click', () => {
+            // [ardb-apply-cardinality] 同时带上用户逐个 Trace 的函数，
+            // 否则 Apply 会把细粒度选择冲掉（勾整个 crate = 几十上百个断点）。
             vscode.postMessage({
                 command: 'updateWhitelistCrates',
-                enabledCrates: Array.from(enabledCrates)
+                enabledCrates: Array.from(enabledCrates),
+                functionSymbols: Array.from(traceRoots),
             });
         });
         container.appendChild(applyBtn);

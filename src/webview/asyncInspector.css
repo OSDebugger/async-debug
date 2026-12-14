@@ -135,6 +135,82 @@ h3 {
     margin-top: 5px;
 }
 
+/* [ardb-proc-group] 进程分组 */
+.proc-group {
+    margin-bottom: 14px;
+    border-left: 2px solid var(--vscode-panel-border, #3c3c3c);
+    padding-left: 8px;
+}
+
+.proc-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    cursor: pointer;
+    user-select: none;
+    border-radius: 3px;
+    font-weight: 600;
+}
+
+.proc-header:hover {
+    background: var(--vscode-list-hoverBackground, rgba(255,255,255,0.06));
+}
+
+.proc-caret {
+    font-size: 10px;
+    opacity: 0.7;
+    width: 10px;
+}
+
+.proc-label {
+    font-size: 12px;
+    letter-spacing: 0.2px;
+}
+
+.proc-count {
+    font-size: 11px;
+    opacity: 0.55;
+    font-weight: 400;
+    margin-left: 4px;
+}
+
+.proc-body {
+    margin-top: 2px;
+}
+
+/* [ardb-sync-collapse-css] 同步帧折叠摘要行 */
+/* [ardb-seen-coros-css] 已结束的协程（曾出现过，现已退出） */
+.node-ended {
+    opacity: 0.55;
+    font-style: italic;
+}
+
+.node-ended::after {
+    content: " (ended)";
+    font-size: 10px;
+    opacity: 0.7;
+    margin-left: 6px;
+}
+
+.collapse-row {
+    cursor: pointer;
+    opacity: 0.6;
+    font-style: italic;
+    user-select: none;
+}
+
+.collapse-row:hover {
+    opacity: 0.9;
+    background: var(--vscode-list-hoverBackground, rgba(255,255,255,0.06));
+    border-radius: 3px;
+}
+
+.collapse-label {
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground, #999);
+}
+
 /* -----------------------------------------------------------------------
    Trace Root section
    ----------------------------------------------------------------------- */

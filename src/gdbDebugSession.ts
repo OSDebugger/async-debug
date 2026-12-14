@@ -107,6 +107,8 @@ export interface AttachRequestArguments extends DebugProtocol.AttachRequestArgum
     }>;
     filePathToBreakpointGroupNames?: { functionArguments: string; functionBody: string; isAsync: boolean };
     breakpointGroupNameToDebugFilePaths?: { functionArguments: string; functionBody: string; isAsync: boolean };
+    // [ardb-prewarm] 在程序开始执行前预加载这些用户程序的符号并预装追踪断点。
+    preload_user_symbols?: string[];
     profileTs?: boolean;       // experiment B: enable TS-side OS profiling
     profileTsLog?: string;     // experiment B: also append [ARD-PROFILE-TS] lines to this file
 }
@@ -140,6 +142,10 @@ export class GDBDebugSession extends DebugSession {
     private inferiorStarted = false;
     private gdbReady = false;       // GDB process has connected and is ready to accept commands
     private isAttachMode = false;   // true when using attach (QEMU) mode
+    // [ardb-prewarm-gate] prewarm 完成信号：首次 continue 必须等它，
+    // 否则程序会先跑过目标函数，poll 断点形同虚设。
+    private prewarmDone: Promise<void> = Promise.resolve();
+    private prewarmAwaited = false;
     private program = '';
     private programArgs: string[] = [];
     private cwd = '';
@@ -175,6 +181,9 @@ export class GDBDebugSession extends DebugSession {
     public osProfiler: OsProfiler | null = null;   // experiment B: null when disabled
     private singleStepProfileCtx: SingleStepCtx | null = null;   // active consecutive-single-step run
     private recentStopThreadId = 1;
+    private recentStopBkptNo: number | undefined;   // 最近一次停止的断点号（多核适配用）
+    private singleStepThreadId: number | undefined;  // 特权级过渡单步序列锁定的线程
+    private pendingReenableBps: number[] = [];       // 临时禁用、待恢复的断点号（防断点重入循环）
     private kernelMemoryRanges: string[][] = [];
     private userMemoryRanges: string[][] = [];
     private programCounterId = 32; // RISC-V PC register id
@@ -186,6 +195,18 @@ export class GDBDebugSession extends DebugSession {
     // Crates the user enabled via ardb-update-whitelist — re-applied after
     // group switches regenerate the whitelist (user symbols enter scope).
     private whitelistEnabledCrates: string[] = [];
+    // 已完成白名单首次初始化的用户组——组切换时据此跳过冗余的
+    // gen→update→load→trace-user-crate 四连（依赖 restore 恢复白名单与入口断点）。
+    private whitelistInitializedGroups: Set<string> = new Set();
+    // 用户在 UI 改过 enabled crates → 下一次组切换需重跑 update+load。
+    private whitelistDirty: boolean = false;
+    // [ardb-k2u-throttle]
+    private lastK2uAt: number = 0;
+    // [ardb-u2k-throttle]
+    private lastU2kAt: number = 0;
+    // [ardb-u2k-in-kernel-throttle]
+    private _lastU2kInKernelFn: string = '';
+    private _lastU2kInKernelAt: number = 0;
 
     constructor(opts: GDBDebugSessionOptions) {
         super();
@@ -336,6 +357,27 @@ export class GDBDebugSession extends DebugSession {
             getWhitelistEnabledCrates(): string[] {
                 return self.whitelistEnabledCrates;
             },
+            getWhitelistInitializedGroups(): Set<string> {
+                return self.whitelistInitializedGroups;
+            },
+            markWhitelistGroupInitialized(group: string): void {
+                self.whitelistInitializedGroups.add(group);
+            },
+            isWhitelistDirty(): boolean {
+                return self.whitelistDirty;
+            },
+            clearWhitelistDirty(): void {
+                self.whitelistDirty = false;
+            },
+            sendCliCommandAndGetOutput(command: string): Promise<string> {
+                // console 输出必须经 captureConsoleOutput 收集（sendCliCommand
+                // 的返回 MINode 不带 console 流输出——审查发现 C1）。
+                if (!self.miDebugger) { return Promise.resolve(''); }
+                return self.miDebugger.captureConsoleOutput(command).catch(() => '');
+            },
+            tsDiag(msg: string) {
+                self.tsDiag(msg);
+            },
         };
 
         this.breakpointGroups = new BreakpointGroups(firstGroup, bpgSession, secondGroup);
@@ -462,6 +504,7 @@ export class GDBDebugSession extends DebugSession {
             } catch {
                 groupNames = [this.breakpointGroups.getCurrentBreakpointGroupName()];
             }
+            this.tsDiag(`[ts-diag] setBreakpoints file="${filePath}" groupNames=[${groupNames.join(', ')}] current="${this.breakpointGroups.getCurrentBreakpointGroupName()}" lines=[${requestedLines.map(b => b.line).join(', ')}]`);
 
             // Save into each matching group (for future group switches)
             for (const groupName of groupNames) {
@@ -642,6 +685,12 @@ export class GDBDebugSession extends DebugSession {
             return;
         }
         try {
+            // [ardb-prewarm-gate] 首次 continue 前确保预加载已完成
+            if (!this.prewarmAwaited) {
+                this.prewarmAwaited = true;
+                await this.prewarmDone;
+                this.tsDiag('[ts-diag] prewarm-gate: released first continue');
+            }
             await this.cleanupVariables();
 
             if (!this.inferiorStarted && !this.isAttachMode) {
@@ -677,6 +726,18 @@ export class GDBDebugSession extends DebugSession {
             await this.miDebugger!.next();
             this.sendResponse(response);
         } catch (err: any) {
+            // GDB 在优化代码上行表缺失/函数边界不可查时报 "Cannot find bounds
+            // of current function"——降级为指令级单步（release 构建常见）
+            if (err?.message?.includes('Cannot find bounds')) {
+                try {
+                    await this.miDebugger!.nextInstruction();
+                    this.sendEvent(new OutputEvent('[ardb] next failed ("Cannot find bounds of current function") — fell back to instruction-level next\n', 'console'));
+                    this.sendResponse(response);
+                } catch (err2: any) {
+                    this.sendErrorResponse(response, 5, err2.message);
+                }
+                return;
+            }
             this.sendErrorResponse(response, 5, err.message);
         }
     }
@@ -695,6 +756,18 @@ export class GDBDebugSession extends DebugSession {
             await this.miDebugger!.step();
             this.sendResponse(response);
         } catch (err: any) {
+            // 同 next：GDB 报 "Cannot find bounds of current function" 时降级为
+            // 指令级单步（-exec-step-instruction 不依赖行表/函数边界）
+            if (err?.message?.includes('Cannot find bounds')) {
+                try {
+                    await this.miDebugger!.stepInstruction();
+                    this.sendEvent(new OutputEvent('[ardb] step failed ("Cannot find bounds of current function") — fell back to instruction-level step\n', 'console'));
+                    this.sendResponse(response);
+                } catch (err2: any) {
+                    this.sendErrorResponse(response, 6, err2.message);
+                }
+                return;
+            }
             this.sendErrorResponse(response, 6, err.message);
         }
     }
@@ -870,8 +943,7 @@ export class GDBDebugSession extends DebugSession {
         const context = args.context || 'repl';
 
         try {
-            const record = await this.miDebugger!.sendCliCommand(expr);
-            const result = this.getConsoleOutput(record);
+            const result = await this.miDebugger!.captureConsoleOutput(expr);
 
             if (context === 'repl' && result) {
                 this.sendEvent(new OutputEvent(
@@ -946,6 +1018,13 @@ export class GDBDebugSession extends DebugSession {
             case 'ardb-gen-whitelist':
                 this.handleArdGenWhitelist(response).catch(err => {
                     this.sendErrorResponse(response, 102, err.message);
+                });
+                break;
+
+            // [ardb-export-cmd] 导出会话为 AI 可读的 JSON
+            case 'ardbExportSession':
+                this.handleArdExportSession(response, args).catch(err => {
+                    this.sendErrorResponse(response, 105, err.message);
                 });
                 break;
 
@@ -1138,14 +1217,28 @@ export class GDBDebugSession extends DebugSession {
     }
 
     private async handleArdReset(response: DebugProtocol.Response): Promise<void> {
-        if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
-        await this.miDebugger.sendCliCommand('ardb-reset');
+        // [ardb-fix-reset] GDB-side state can only be cleared while a session is
+        // live, but the on-disk artifacts must be removed either way -- otherwise
+        // pressing Reset after the program exits looks like a no-op, and the next
+        // "Gen Whitelist" re-materialises the cached crate list.
+        if (this.miDebugger) {
+            try {
+                await this.miDebugger.sendCliCommand('ardb-reset');
+            } catch (e) {
+                console.warn('[ardb] ardb-reset failed:', e);
+            }
+        }
+        // Python 侧的 saved state 已被 ardb-reset 清空，TS 侧的白名单瘦身
+        // 状态（已初始化组、dirty）必须同步清空，否则下次切换会错误跳过重建。
+        this.whitelistInitializedGroups.clear();
+        this.whitelistDirty = false;
         // Clean up debug artifacts produced during the session:
-        // trace logs, snapshot, whitelist files. They are regenerated lazily
-        // by the GDB Python side / whitelist commands on next use.
+        // trace logs, snapshot, whitelist files, and the whitelist cache
+        // directory (otherwise the next whitelist build is served from cache).
         const artifactFiles = [
             'ardb.log',
             'ardb_diag.log',
+            'ardb_ts_diag.log',
             'ardb_snapshot.json',
             'poll_functions.txt',
             'poll_functions_grouped.json',
@@ -1160,7 +1253,43 @@ export class GDBDebugSession extends DebugSession {
                 console.warn(`[ardb] failed to remove artifact ${p}:`, e);
             }
         }
+        try {
+            const cacheDir = path.join(this.tempDir, 'whitelist_cache');
+            if (fs.existsSync(cacheDir)) {
+                fs.rmSync(cacheDir, { recursive: true, force: true });
+            }
+        } catch (e) {
+            console.warn('[ardb] failed to remove whitelist_cache:', e);
+        }
         response.body = {};
+        this.sendResponse(response);
+    }
+
+    // [ardb-export-cmd] 调用 Python 侧的 ardb-export-session
+    private async handleArdExportSession(
+        response: DebugProtocol.Response,
+        args: any,
+    ): Promise<void> {
+        const outPath = (args && args.path) || '';
+        if (!outPath) {
+            response.body = { ok: false, error: 'missing path' };
+            this.sendResponse(response);
+            return;
+        }
+        const escaped = outPath.replace(/"/g, '\\"');
+        // [ardb-export-fix2] sendCliCommand 返回 MINode 对象（不含 console 流），
+        // 必须用 captureConsoleOutput 才能拿到 Python 侧 gdb.write 的输出。
+        const out = await this.miDebugger!
+            .captureConsoleOutput(`ardb-export-session "${escaped}"`)
+            .catch((e: any) => `error: ${e?.message ?? e}`);
+        // [ardb-export-diag] 把实际输出写进诊断日志
+        this.tsDiag(`[ts-diag] export-session path="${outPath}" raw="${out.slice(0, 400)}"`);
+        const m = /(\d+) snapshots/.exec(out);
+        response.body = {
+            ok: out.includes('session exported'),
+            snapshots: m ? parseInt(m[1], 10) : 0,
+            output: out,
+        };
         this.sendResponse(response);
     }
 
@@ -1175,7 +1304,13 @@ export class GDBDebugSession extends DebugSession {
     private async handleArdTrace(response: DebugProtocol.Response, args: any): Promise<void> {
         if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
         const symbol = args?.symbol || '';
-        await this.miDebugger.sendCliCommand(`ardb-trace ${symbol}`);
+        // [ardb-trace-quote] 符号名可能含 '#'（{async_fn#0}），GDB 会当注释截断，
+        // 必须加引号；同时读回输出便于排障。
+        const quoted = `"${String(symbol).replace(/"/g, '\\"')}"`;
+        const out = await this.miDebugger
+            .captureConsoleOutput(`ardb-trace ${quoted}`)
+            .catch((e: any) => `error: ${e?.message ?? e}`);
+        this.tsDiag(`[ts-diag] trace symbol=${symbol} -> ${String(out).trim().slice(0, 150)}`);
         response.body = {};
         this.sendResponse(response);
     }
@@ -1188,8 +1323,7 @@ export class GDBDebugSession extends DebugSession {
             return;
         }
         if (!this.miDebugger) { response.body = { groupedWhitelist: null }; this.sendResponse(response); return; }
-        const record = await this.miDebugger.sendCliCommand('ardb-get-whitelist-grouped');
-        const output = this.getConsoleOutput(record);
+        const output = await this.miDebugger.captureConsoleOutput('ardb-get-whitelist-grouped');
         const parsed = this.parseJsonFromOutput(output) as GroupedWhitelist | undefined;
         response.body = { groupedWhitelist: parsed || null };
         this.sendResponse(response);
@@ -1204,17 +1338,50 @@ export class GDBDebugSession extends DebugSession {
     private async handleArdUpdateWhitelist(response: DebugProtocol.Response, args: any): Promise<void> {
         if (!this.miDebugger) { response.body = {}; this.sendResponse(response); return; }
         const enabledCrates = args?.enabledCrates || [];
+        // [ardb-apply-cardinality-2] 用户逐个 Trace 的函数，随 Apply 一并保留
+        const functionSymbols: string[] = args?.functionSymbols || [];
         this.whitelistEnabledCrates = enabledCrates;
-        const payload = JSON.stringify({ enabled_crates: enabledCrates });
-        await this.miDebugger.sendCliCommand(`ardb-update-whitelist ${payload}`);
-        response.body = {};
+        // 白名单内容将变化：已装的 callsite 断点与已初始化组的白名单都过期，
+        // 置 dirty 让下一次组切换重跑 update+load（Python 侧会清空 callsite 集合）。
+        this.whitelistDirty = true;
+        const payload = JSON.stringify({
+            enabled_crates: enabledCrates,
+            function_symbols: functionSymbols,
+        });
+        await this.miDebugger.captureConsoleOutput(`ardb-update-whitelist ${payload}`);
+
+        // [ardb-whitelist-apply-now] 立即装断点，不等下一次组切换。
+        // 之前只写文件 + 置 dirty，用户点 Apply 后看不到任何变化。
+        const traceResults: string[] = [];
+        for (const crate of enabledCrates) {
+            try {
+                const out = await this.miDebugger.captureConsoleOutput(
+                    `ardb-trace-user-crate ${crate}`);
+                const m = /(\d+) BPs installed/.exec(out);
+                traceResults.push(`${crate}: ${m ? m[1] : '?'} BPs`);
+            } catch (e: any) {
+                traceResults.push(`${crate}: error`);
+            }
+        }
+        // [ardb-apply-cardinality-2] 补装用户逐个 Trace 的函数
+        let functionTraced = 0;
+        for (const sym of functionSymbols) {
+            try {
+                const quoted = `"${String(sym).replace(/"/g, '\\"')}"`;
+                const out = await this.miDebugger.captureConsoleOutput(`ardb-trace ${quoted}`);
+                if (/\[ARD\]/.test(out)) { functionTraced += 1; }
+            } catch { /* ignore */ }
+        }
+        this.tsDiag(
+            `[ts-diag] apply-whitelist: ${traceResults.join(', ')} | functions=${functionTraced}`);
+
+        response.body = { traceResults, functionTraced };
         this.sendResponse(response);
     }
 
     private async handleArdInferTraceRoot(response: DebugProtocol.Response): Promise<void> {
         if (!this.miDebugger) { response.body = { inferredTraceRoot: null }; this.sendResponse(response); return; }
-        const record = await this.miDebugger.sendCliCommand('ardb-infer-trace-root');
-        const output = this.getConsoleOutput(record);
+        const output = await this.miDebugger.captureConsoleOutput('ardb-infer-trace-root');
         const result = this.parseJsonFromOutput(output) as InferredTraceRoot | undefined;
         response.body = { inferredTraceRoot: result || null };
         this.sendResponse(response);
@@ -1242,8 +1409,9 @@ export class GDBDebugSession extends DebugSession {
     private async handleArdExecuteCommand(response: DebugProtocol.Response, args: any): Promise<void> {
         if (!this.miDebugger) { response.body = { result: '' }; this.sendResponse(response); return; }
         const command = args?.command || '';
-        const record = await this.miDebugger.sendCliCommand(command);
-        const result = this.getConsoleOutput(record);
+        // sendCliCommand 的返回 MINode 不带 console 输出，必须用
+        // captureConsoleOutput 收集（handleLocate 依赖此输出解析行号）。
+        const result = await this.miDebugger.captureConsoleOutput(command);
         response.body = { result };
         this.sendResponse(response);
     }
@@ -1288,6 +1456,21 @@ export class GDBDebugSession extends DebugSession {
                 this.osDebugReady = true;
                 this.inferiorStarted = true;
 
+                // 程序身份判定所需的内存区间同步给 Python 侧
+                if (attachConfig.kernel_memory_ranges || attachConfig.user_memory_ranges) {
+                    const payload = JSON.stringify({
+                        kernel: attachConfig.kernel_memory_ranges ?? null,
+                        user: attachConfig.user_memory_ranges ?? null,
+                    });
+                    this.miDebugger!.sendCliCommand(`ardb-set-memory-ranges ${payload}`).catch(() => {});
+                }
+
+                // 特权级过渡期单步只放行目标 vCPU（其余保持冻结）。
+                // 注意必须用 "step" 模式而非 "on"：on 的语义是 continue 也只放行
+                // 当前线程——会把从核永久冻结在复位向量（SMP=2 真机实测发现，
+                // 内核忙等 hart 上线而死锁）。step 模式单步锁当前线程、continue 放行全部。
+                this.miDebugger!.sendCliCommand('set scheduler-locking step').catch(() => {});
+
                 // Auto-insert function-name border breakpoints into GDB.
                 // These are the borders that drive the OS state machine (e.g. into_user, handle_syscall).
                 // They are inserted as raw function-name breakpoints and are transparent to the user.
@@ -1305,6 +1488,76 @@ export class GDBDebugSession extends DebugSession {
                     } catch (e) {
                         console.error(`[ardb] failed to auto-insert border BP "${funcName}":`, e);
                     }
+                }
+
+                // [ardb-prewarm] 程序尚未开始执行（QEMU 带 -S），此刻预加载用户
+                // 符号并预装追踪断点，才能保证目标函数第一次执行时断点已经就位。
+                if (attachConfig.preload_user_symbols?.length) {
+                  // [ardb-prewarm-sync] 在这里就等它跑完，而不是只存一个 Promise。
+                  // 否则用户按下第一次 F5 时预加载可能还没完成，断点装晚了就不命中。
+                  await (async () => {
+                    for (const groupName of attachConfig.preload_user_symbols!) {
+                        try {
+                            const resolver: any = (this.breakpointGroups as any)?.session?.breakpointGroupNameToDebugFilePaths;
+                            const spec = attachConfig.breakpointGroupNameToDebugFilePaths;
+                            const fallback = spec
+                                ? toFunctionString({ body: spec.functionBody, args: [spec.functionArguments] })
+                                : '() => []';
+                            const resolved = typeof resolver === 'function'
+                                ? resolver(groupName)
+                                : eval(fallback)(groupName);
+                            const files: string[] = Array.isArray(resolved)
+                                ? resolved.map((e: any) => typeof e === 'string' ? e : e.path)
+                                : [];
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: files=${JSON.stringify(files)}`);
+                            for (const f of files) {
+                                const ok = await this.miDebugger!.addSymbolFile(f, undefined).catch(() => false);
+                                this.tsDiag(`[ts-diag] prewarm ${groupName}: addSymbolFile(${f}) => ${ok}`);
+                                // [ardb-prewarm-register] 登记，避免切组时重复加载
+                                // （重复加载会触发 new_objfile，把刚装好的断点清掉）。
+                                if (ok) {
+                                    (this.breakpointGroups as any)?.markSymbolLoaded?.(f);
+                                }
+                            }
+                            // 白名单四连：把该 crate 的 poll 断点一次性装上
+                            const send = (cmd: string): Promise<string> =>
+                                this.miDebugger!.sendCliCommand(cmd).then(() => '').catch(() => '');
+                            // [ardb-prewarm-program] 必须先把「当前用户程序」设成该组名。
+                            // 否则 PollEntryBP 的程序门控（program vs _active_program）
+                            // 永远不通过，断点命中了也会被静默丢弃，Poll 恒为 0。
+                            await send(`ardb-set-current-program ${groupName}`);
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: current-program set`);
+                            // [ardb-prewarm-fresh] 用户符号刚加载完，强制刷新白名单，
+                            // 避免命中"符号未加载时"生成的旧缓存（那份不含本程序）。
+                            try {
+                                const cacheDir = path.join(this.tempDir, 'whitelist_cache');
+                                if (fs.existsSync(cacheDir)) {
+                                    for (const f of fs.readdirSync(cacheDir)) {
+                                        try { fs.unlinkSync(path.join(cacheDir, f)); } catch { /* ignore */ }
+                                    }
+                                    this.tsDiag(`[ts-diag] prewarm ${groupName}: whitelist cache cleared`);
+                                }
+                            } catch { /* ignore */ }
+                            await send('ardb-gen-whitelist');
+                            const payload = JSON.stringify({ enabled_crates: [groupName] });
+                            await send(`ardb-update-whitelist ${payload}`);
+                            await send('ardb-load-whitelist');
+                            const traceOut = await this.miDebugger!
+                                .sendCliCommand(`ardb-trace-user-crate ${groupName}`)
+                                .then(() => '').catch(() => '');
+                            // [ardb-prewarm-kernel] 同时追踪内核侧的 user_task_top
+                            // （在 trampoline crate 里）。它的 poll 发生在内核态，
+                            // 是刷新「活跃进程 pid」缓存的唯一可靠时机。
+                            await send('ardb-trace-user-crate trampoline');
+                            this.tsDiag(`[ts-diag] prewarm: trampoline traced`);
+                            this.tsDiag(`[ts-diag] prewarm ${groupName}: trace-user-crate done`);
+                            void traceOut;
+                        } catch (e: any) {
+                            this.tsDiag(`[ts-diag] prewarm ${groupName} failed: ${e?.message ?? e}`);
+                        }
+                    }
+                  })();
+                  this.tsDiag('[ts-diag] prewarm-sync: all preloads finished before debug-ready returns');
                 }
 
                 // Auto-insert function-name hook breakpoints into GDB.
@@ -1335,9 +1588,27 @@ export class GDBDebugSession extends DebugSession {
             this.sendEvent(new InitializedEvent());
         });
 
-        this.miDebugger!.on('breakpoint', (node: MINode) => {
+        // 统一记录停止事件上下文：线程号 + 断点号 + 待恢复断点的恢复时机。
+        // 注意 MI 层把停止分流到 breakpoint/step-end/step-other/signal-stop/stopped
+        // 五个事件——断点命中走 breakpoint 事件，此前只在 stopped 里记录断点号
+        // 导致防重入逻辑拿不到号（实测 bkpt=-，刷屏无法打破）。
+        const recordStopContext = (node: MINode): number => {
             const threadId = this.getThreadId(node);
             this.recentStopThreadId = threadId;
+            this.recentStopBkptNo = parseInt(node.record('bkptno') || '0') || undefined;
+            // 恢复此前临时禁用的断点（本次停止不是它们之一时恢复，避免重入循环）
+            if (this.pendingReenableBps.length > 0
+                && (!this.recentStopBkptNo || !this.pendingReenableBps.includes(this.recentStopBkptNo))) {
+                for (const n of this.pendingReenableBps) {
+                    this.miDebugger!.sendCliCommand(`enable ${n}`).catch(() => {});
+                }
+                this.pendingReenableBps = [];
+            }
+            return threadId;
+        };
+
+        this.miDebugger!.on('breakpoint', (node: MINode) => {
+            const threadId = recordStopContext(node);
             if (this.osDebugReady) {
                 const bkptno = node.record('bkptno') || '?';
                 console.log(`[ardb] breakpoint hit: bkptno=${bkptno}, state=${OSStates[this.osState.status]}`);
@@ -1349,8 +1620,7 @@ export class GDBDebugSession extends DebugSession {
         });
 
         this.miDebugger!.on('step-end', (node: MINode) => {
-            const threadId = this.getThreadId(node);
-            this.recentStopThreadId = threadId;
+            const threadId = recordStopContext(node);
             if (this.osDebugReady) {
                 this.osStateTransition(new OSEvent(OSEvents.STOPPED));
             } else {
@@ -1361,8 +1631,7 @@ export class GDBDebugSession extends DebugSession {
         });
 
         this.miDebugger!.on('step-other', (node: MINode) => {
-            const threadId = this.getThreadId(node);
-            this.recentStopThreadId = threadId;
+            const threadId = recordStopContext(node);
             if (this.osDebugReady) {
                 this.osStateTransition(new OSEvent(OSEvents.STOPPED));
             } else {
@@ -1373,8 +1642,7 @@ export class GDBDebugSession extends DebugSession {
         });
 
         this.miDebugger!.on('signal-stop', (node: MINode) => {
-            const threadId = this.getThreadId(node);
-            this.recentStopThreadId = threadId;
+            const threadId = recordStopContext(node);
             if (this.osDebugReady) {
                 this.osStateTransition(new OSEvent(OSEvents.STOPPED));
             } else {
@@ -1387,8 +1655,7 @@ export class GDBDebugSession extends DebugSession {
         });
 
         this.miDebugger!.on('stopped', (node: MINode) => {
-            const threadId = this.getThreadId(node);
-            this.recentStopThreadId = threadId;
+            const threadId = recordStopContext(node);
             if (this.osDebugReady) {
                 this.osStateTransition(new OSEvent(OSEvents.STOPPED));
             } else {
@@ -1441,9 +1708,73 @@ export class GDBDebugSession extends DebugSession {
     // OS debug: state machine + doAction
     // -----------------------------------------------------------------------
 
+    /** 用 vCPU 扫描刷新目标用户程序（为多核并行铺路；失败静默回退 hook 值）。 */
+    private async refreshNextGroupFromVcpuScan(): Promise<void> {
+        if (!this.miDebugger || !this.breakpointGroups) { return; }
+        try {
+            const out = await this.miDebugger.captureConsoleOutput('ardb-get-vcpu-programs');
+            const parsed = this.parseJsonFromOutput(out) as Record<string, string> | undefined;
+            if (parsed) {
+                for (const prog of Object.values(parsed)) {
+                    if (prog && prog !== 'kernel' && prog !== 'unknown') {
+                        this.breakpointGroups.setNextBreakpointGroup(prog);
+                        return;
+                    }
+                }
+            }
+        } catch { /* best-effort：回退 hook 值 */ }
+    }
+
+    /** K→U 边界命中后的处置：先读 sepc 分类。
+     * SMP=2 内核里 user_return 兼作内核任务的栈切换（sepc 指向内核续点）——
+     * 那不是真正的 K→U 切换，静默继续；sepc 指向用户才是真过渡。 */
+    private maybeEnterUserFromBorder(): void {
+        if (!this.miDebugger) { return; }
+        this.miDebugger.sendCommand('data-evaluate-expression "$sepc"').then(res => {
+            const sepcStr = res.result('value') || '';
+            const sepc = parseAddr(sepcStr);
+            if (sepc === undefined || !isUserAddr(sepc, this.userMemoryRanges)) {
+                this.tsDiag(`[ts-diag] K→U border hit but sepc=kernel (${sepcStr}) — kernel task switch, continuing silently`);
+                this.pendingBreakpointNode = undefined;
+                this.miDebugger!.continue();
+                return;
+            }
+            this.tsDiag(`[ts-diag] K→U border hit, sepc=user (${sepcStr}) — real transition`);
+            // [ardb-k2u-throttle] 内核高频 poll 同一个用户任务时（user_task_top），
+            // 每次 poll 都产生一次真实的 K→U 转换。每次都切组会把用户断点
+            // 反复重建，永远追不上执行（实测断点编号涨到 1400+）。
+            // 500ms 内只认第一次。
+            const _now = Date.now();
+            if (this.lastK2uAt && _now - this.lastK2uAt < 500) {
+                this.tsDiag(`[ts-diag] K→U throttle: skip (${_now - this.lastK2uAt}ms)`);
+                this.pendingBreakpointNode = undefined;
+                this.miDebugger!.continue();
+                return;
+            }
+            this.lastK2uAt = _now;
+            this.refreshNextGroupFromVcpuScan().then(() => {
+                this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
+            });
+        }).catch(() => {
+            // 读 sepc 失败：回退原行为（按真过渡处理）
+            this.refreshNextGroupFromVcpuScan().then(() => {
+                this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
+            });
+        });
+    }
+
+    /** TS 侧状态机诊断日志（多核排障用，写入 temp/ardb_ts_diag.log）。 */
+    private tsDiag(msg: string): void {
+        try {
+            fs.appendFileSync(path.join(this.tempDir, 'ardb_ts_diag.log'), msg + '\n');
+        } catch { /* best-effort */ }
+    }
+
     private osStateTransition(event: OSEvent): void {
         let actions: Action[];
+        const from = OSStates[this.osState.status];
         [this.osState, actions] = stateTransition(OSStateMachine, this.osState, event);
+        this.tsDiag(`[ts-diag] event=${OSEvents[event.type]} state=${from}->${OSStates[this.osState.status]} stopTid=${this.recentStopThreadId} bkpt=${this.recentStopBkptNo ?? '-'} lockTid=${this.singleStepThreadId ?? '-'} actions=${actions.map(a => DebuggerActions[a.type]).join(',') || '-'}`);
         actions.forEach(action => { this.doAction(action); });
     }
 
@@ -1540,6 +1871,17 @@ export class GDBDebugSession extends DebugSession {
 
         if (action.type === DebuggerActions.check_if_kernel_yet) {
             this.showInfo('doing action: check_if_kernel_yet');
+            // 多核适配：单步序列只跟踪锁定线程；其他线程的停止静默继续
+            // （外来断点临时禁用，防原地重入刷屏；序列结束后自动恢复）
+            if (this.singleStepThreadId !== undefined && this.recentStopThreadId !== this.singleStepThreadId) {
+                this.tsDiag(`[ts-diag] foreign stop ignored (lockTid=${this.singleStepThreadId}, stopTid=${this.recentStopThreadId}, bkpt=${this.recentStopBkptNo ?? '-'})`);
+                if (this.recentStopBkptNo) {
+                    this.miDebugger!.sendCliCommand(`disable ${this.recentStopBkptNo}`).catch(() => {});
+                    this.pendingReenableBps.push(this.recentStopBkptNo);
+                }
+                this.miDebugger!.continue();
+                return;
+            }
             this.miDebugger.getSomeRegisterValues([this.programCounterId]).then(regs => {
                 if (!regs || regs.length === 0 || !regs[0]) {
                     console.warn('[ardb] check_if_kernel_yet: no register data, retrying step');
@@ -1560,6 +1902,17 @@ export class GDBDebugSession extends DebugSession {
         }
         else if (action.type === DebuggerActions.check_if_user_yet) {
             this.showInfo('doing action: check_if_user_yet');
+            // 多核适配：单步序列只跟踪锁定线程；其他线程的停止静默继续
+            // （外来断点临时禁用，防原地重入刷屏；序列结束后自动恢复）
+            if (this.singleStepThreadId !== undefined && this.recentStopThreadId !== this.singleStepThreadId) {
+                this.tsDiag(`[ts-diag] foreign stop ignored (lockTid=${this.singleStepThreadId}, stopTid=${this.recentStopThreadId}, bkpt=${this.recentStopBkptNo ?? '-'})`);
+                if (this.recentStopBkptNo) {
+                    this.miDebugger!.sendCliCommand(`disable ${this.recentStopBkptNo}`).catch(() => {});
+                    this.pendingReenableBps.push(this.recentStopBkptNo);
+                }
+                this.miDebugger!.continue();
+                return;
+            }
             // Read the sepc CSR instead of PC. On RISC-V GDB, stepi may not follow sret
             // into user space (it steps to the next instruction in memory). By reading sepc
             // we can determine the sret target address BEFORE sret actually executes.
@@ -1598,7 +1951,7 @@ export class GDBDebugSession extends DebugSession {
                     for (const border of borders) {
                         if (this.matchesBorder({file: filepath, line: lineNumber, function: v[0].function}, border, 'kernel_to_user')) {
                             matched = true;
-                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
+                            this.maybeEnterUserFromBorder();
                             break;
                         }
                     }
@@ -1626,19 +1979,56 @@ export class GDBDebugSession extends DebugSession {
                         const filepath = v[0].file;
                         const lineNumber = v[0].line;
                         const borders = this.breakpointGroups?.getCurrentBreakpointGroup()?.borders;
+                        let matched = false;
                         if (borders) {
                             for (const border of borders) {
                                 if (this.matchesBorder({file: filepath, line: lineNumber, function: v[0].function}, border, 'user_to_kernel')) {
-                                    this.pendingBreakpointNode = undefined;
-                                    // PC was already in kernel (no single-step run happened);
-                                    // clear any stale single-step profile context just in case.
-                                    this.endSingleStepProfile();
-                                    this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
-                                    return;
+                                    matched = true;
+                                    break;
                                 }
                             }
                         }
-                        this.sendUserStoppedEvent();
+                        if (!matched) {
+                            this.sendUserStoppedEvent();
+                            return;
+                        }
+                        // [ardb-utok-sepc] 命中的内核函数可能是内核自己被反复 poll 的
+                        // 协程（async-os 的 user_task_top），不是真正的 U→K 过渡。
+                        // 判据与 K→U 侧一致：读 sepc——指向用户才是真过渡，
+                        // 指向内核就是内核内部调用，静默继续（否则会无限切组）。
+                        this.miDebugger!.sendCommand('data-evaluate-expression "$sepc"').then(sepcRes => {
+                            const sepcStr = sepcRes.result('value') || '';
+                            const sepc = parseAddr(sepcStr);
+                            const realTransition = sepc !== undefined
+                                && isUserAddr(sepc, this.userMemoryRanges);
+                            if (!realTransition) {
+                                this.tsDiag(`[ts-diag] U→K border hit but sepc=kernel (${sepcStr}) — kernel internal poll, continuing silently`);
+                                this.pendingBreakpointNode = undefined;
+                                this.endSingleStepProfile();
+                                this.miDebugger!.continue();
+                                return;
+                            }
+                            this.tsDiag(`[ts-diag] U→K border hit, sepc=user (${sepcStr}) — real transition`);
+                            this.pendingBreakpointNode = undefined;
+                            this.endSingleStepProfile();
+                            // [ardb-u2k-throttle] user_task_top 每次 poll 都会经过
+                            // trap_vector_base，若每次切换断点组，用户断点永远
+                            // 追不上执行（实测切组 49 次、断点编号 2100+）。
+                            // 300ms 内只认第一次 U→K。
+                            const _now = Date.now();
+                            if (this.lastU2kAt && _now - this.lastU2kAt < 300) {
+                                this.tsDiag(`[ts-diag] U→K throttle: skip (${_now - this.lastU2kAt}ms)`);
+                                this.miDebugger!.continue();
+                                return;
+                            }
+                            this.lastU2kAt = _now;
+                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
+                        }).catch(() => {
+                            // 读 sepc 失败：回退原行为（按真过渡处理）
+                            this.pendingBreakpointNode = undefined;
+                            this.endSingleStepProfile();
+                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL));
+                        });
                     });
                     return;
                 }
@@ -1666,6 +2056,8 @@ export class GDBDebugSession extends DebugSession {
         }
         else if (action.type === DebuggerActions.start_consecutive_single_steps) {
             this.showInfo('doing action: start_consecutive_single_steps');
+            // 多核适配：锁定本次单步序列跟踪的线程（其余线程的停止会被忽略）
+            this.singleStepThreadId = this.recentStopThreadId;
             this.beginSingleStepProfile();
             this.countSingleStepProfile();
             this.miDebugger.stepInstruction();
@@ -1697,11 +2089,19 @@ export class GDBDebugSession extends DebugSession {
             });
         }
         else if (action.type === DebuggerActions.high_level_switch_breakpoint_group_to_low_level) {
+            // [ardb-commit-cleanup] 进入内核态时总是切组。
+            // 曾尝试过"用户组常驻、进入内核不切组"，实测会让树里丢失 USER 节点
+            // （边界断点 trap_vector_base 在相邻指令上会连续判出 K→U 再 U→K，
+            // 跳过切组后错误状态得不到纠正），已回退。
+            // 多核适配：过渡完成，解除单步序列的线程锁定
+            this.singleStepThreadId = undefined;
             const highLevelName = this.breakpointGroups!.getCurrentBreakpointGroupName();
             this.breakpointGroups!.updateCurrentBreakpointGroup(this.breakpointGroups!.getNextBreakpointGroup(), true);
             this.breakpointGroups!.setNextBreakpointGroup(highLevelName);
         }
         else if (action.type === DebuggerActions.low_level_switch_breakpoint_group_to_high_level) {
+            // 多核适配：过渡完成，解除单步序列的线程锁定
+            this.singleStepThreadId = undefined;
             const lowLevelName = this.breakpointGroups!.getCurrentBreakpointGroupName();
             const highLevelName = this.breakpointGroups!.getNextBreakpointGroup();
             this.breakpointGroups!.updateCurrentBreakpointGroup(highLevelName, true);
@@ -1729,6 +2129,8 @@ export class GDBDebugSession extends DebugSession {
                         try {
                             const hookResult = await eval(hook.behavior)();
                             this.breakpointGroups!.setNextBreakpointGroup(hookResult);
+                            // 事件驱动的程序身份同步给 Python 侧（桶选择/断点门控依据）
+                            this.miDebugger!.sendCliCommand(`ardb-set-current-program ${hookResult}`).catch(() => {});
                             this.showInfo('hook matched, next group: ' + hookResult);
                         } catch (e: any) {
                             this.showInfo('hook eval failed: ' + (e?.message ?? e));
@@ -1744,7 +2146,7 @@ export class GDBDebugSession extends DebugSession {
                     for (const border of currentGroup.borders) {
                         if (this.matchesBorder({file: filepath, line: lineNumber, function: v[0].function}, border, 'kernel_to_user')) {
                             this.pendingBreakpointNode = undefined;
-                            this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
+                            this.maybeEnterUserFromBorder();
                             return;
                         }
                     }
@@ -1754,9 +2156,26 @@ export class GDBDebugSession extends DebugSession {
                 // while still in kernel state, it means the kernel internally
                 // called this function (e.g. during init). This is NOT a real
                 // privilege transition — silently continue.
+                // 多核适配：continue 会原地重入该断点（无限循环）。临时禁用后继续，
+                // 下次停止时由 stopped 处理器自动恢复。
                 const fn = v[0].function;
                 if (fn && this.functionBorderNamesUtoK.some(name => fn.includes(name))) {
-                    console.log(`[ardb] U→K border hit in kernel state (fn="${fn}") — internal call, continuing silently`);
+                    // [ardb-u2k-in-kernel-throttle] 原实现用「临时禁用断点」防原地重入：
+                    // disable N → continue → 等下次停止时 enable N。但内核内部调用
+                    // trap_vector_base 可能连续发生数十上百次，中间没有正常停止，
+                    // 于是 U→K 边界断点长期处于禁用状态，真正的用户→内核转换就
+                    // 检测不到了（实测出现 193 次 disable，边界检测失效）。
+                    // 改用时间戳节流：不禁用断点，只限制日志与继续的频率。
+                    const _now = Date.now();
+                    const _sameFn = this._lastU2kInKernelFn === fn;
+                    if (_sameFn && this._lastU2kInKernelAt && _now - this._lastU2kInKernelAt < 200) {
+                        this.pendingBreakpointNode = undefined;
+                        this.miDebugger!.continue();
+                        return;
+                    }
+                    this._lastU2kInKernelFn = fn;
+                    this._lastU2kInKernelAt = _now;
+                    this.tsDiag(`[ts-diag] U→K-in-kernel: throttled continue (fn=${fn})`);
                     this.pendingBreakpointNode = undefined;
                     this.miDebugger!.continue();
                     return;
@@ -1859,30 +2278,6 @@ export class GDBDebugSession extends DebugSession {
             // ignore read/parse errors
         }
         return undefined;
-    }
-
-    /** Extract console stream output accumulated by MI2 sendCliCommand result */
-    private getConsoleOutput(node: MINode): string {
-        // MI2's sendCliCommand collects console stream lines into resultRecords?.results
-        // via the consoleOutput mechanism — but our MI2 port doesn't expose that directly.
-        // The 'msg' field is set by the pending.consoleOutput join in handleResultRecord.
-        // Actually MINode.result('') won't work here because MINode uses a different structure.
-        // We need to get the raw console output that was collected.
-        // MI2.sendCommand accumulates consoleOutput and sets record.data.msg — but wait,
-        // we ported MI2 which does NOT use MIRecord — it uses MINode from mi_parse.
-        // The consoleOutput accumulation in code-debug's MI2 is done in handleResultRecord
-        // which we did NOT port (we use onOutput instead).
-        //
-        // We need to retrieve it differently. The CLI command output goes as console-stream
-        // records ('~"..."') which are emitted as 'msg' events with type 'console'.
-        // But we need to capture them synchronously per-command.
-        //
-        // Solution: use sendCommand with interpreter-exec directly and collect the console
-        // lines that arrive before the result record. We implement this via a buffered
-        // approach in sendCliCommandBuffered below.
-        if (!node) return '';
-        // The consoleOutput is stored in node via our patched sendCommand
-        return (node as any)._consoleOutput || '';
     }
 
     private parseJsonFromOutput(output: string): any | undefined {

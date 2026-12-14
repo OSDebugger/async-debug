@@ -34,6 +34,11 @@ export class AsyncInspectorPanel {
                     case 'genWhitelist':
                         await this.handleGenWhitelist();
                         break;
+                    case 'exportSession':
+                        // [ardb-export-button] 面板按钮入口，与命令面板的
+                        // ARD: Export Session 走同一套导出逻辑
+                        await vscode.commands.executeCommand('ardb.exportSession');
+                        break;
                     case 'trace':
                         await this.handleTrace(message.symbol);
                         break;
@@ -41,7 +46,7 @@ export class AsyncInspectorPanel {
                         await this.handleSnapshot();
                         break;
                     case 'selectNode':
-                        await this.handleSelectNode(message.cid);
+                        await this.handleSelectNode(message);
                         break;
                     case 'locate':
                         await this.handleLocate(message.symbol);
@@ -50,7 +55,9 @@ export class AsyncInspectorPanel {
                         await this.handleRefreshCandidates();
                         break;
                     case 'updateWhitelistCrates':
-                        await this.handleUpdateWhitelistCrates(message.enabledCrates);
+                        // [ardb-apply-cardinality]
+                        await this.handleUpdateWhitelistCrates(
+                            message.enabledCrates, message.functionSymbols);
                         break;
                 }
             },
@@ -142,6 +149,12 @@ export class AsyncInspectorPanel {
         }
     }
 
+    // [ardb-refresh-snapshot-method] Public entry so the command palette can ask
+    // the panel to re-pull a snapshot (the toolbar button was removed in v2).
+    public async refreshSnapshot(): Promise<void> {
+        await this.handleSnapshot();
+    }
+
     private async handleSnapshot(): Promise<void> {
         if (!this._debugSession) {
             console.warn('[AsyncInspector] handleSnapshot: no debug session');
@@ -154,6 +167,9 @@ export class AsyncInspectorPanel {
         if (snapshot) {
             this._lastSnapshot = snapshot;
             this.updateTreeFromSnapshot(snapshot);
+            // [ardb-ended-render] 已结束的协程单独成为进程组下的根节点。
+            // 内核异步函数生命周期极短，停住时已退出影子栈，只能靠这份列表显示。
+            this.mergeEndedCorosIntoTree(snapshot);
 
             this._panel.webview.postMessage({
                 command: 'updateTree',
@@ -162,34 +178,60 @@ export class AsyncInspectorPanel {
         }
     }
 
-    private async handleSelectNode(cid: number | null): Promise<void> {
-        if (cid === null || !this._debugSession) {
+    private async handleSelectNode(message: any): Promise<void> {
+        if (!this._debugSession) {
             return;
         }
 
-        const snapshot = this._lastSnapshot;
-        if (!snapshot) {
+        // 1. 树节点在快照合并时已持久化源码位置 —— 直接跳转。
+        //    对 async/sync 节点都成立，且不依赖"该节点是否还在最近一次
+        //    快照路径里"（旧节点同样可跳）。
+        const file = message?.fullname || message?.file;
+        const line = message?.line || 0;
+        if (file && line > 0) {
+            await this.handleSelectFrame(file, line);
             return;
         }
 
-        // Find the node in the snapshot path that matches this CID.
-        let targetNode: any = null;
-        for (let i = 0; i < snapshot.path.length; i++) {
-            const node = snapshot.path[i];
-            if (node.type === 'async' && node.cid === cid) {
-                targetNode = node;
-                break;
+        const cid = message?.cid;
+        if (cid !== null && cid !== undefined) {
+            // 2. 旧数据回退：按 CID 在最近一次快照路径里找源码位置。
+            const snapshot = this._lastSnapshot;
+            if (snapshot) {
+                for (let i = 0; i < snapshot.path.length; i++) {
+                    const node = snapshot.path[i];
+                    if (node.type === 'async' && node.cid === cid) {
+                        const filePath = node.fullname || node.file;
+                        const nodeLine = node.line || 0;
+                        if (filePath && nodeLine > 0) {
+                            await this.handleSelectFrame(filePath, nodeLine);
+                            return;
+                        }
+                        break;
+                    }
+                }
             }
         }
 
-        if (targetNode) {
-            // Prefer fullname (absolute path), fall back to file (relative path).
-            const filePath = targetNode.fullname || targetNode.file;
-            const line = targetNode.line || 0;
-            if (filePath && line > 0) {
-                await this.handleSelectFrame(filePath, line);
+        // 3. 同步节点没有源码位置时：用节点记录的 PC 问 GDB。
+        const addr = message?.addr;
+        if (addr) {
+            try {
+                const result = await this._debugSession.customRequest('ardb-execute-command', {
+                    command: `info line *${addr}`
+                });
+                const output = result?.result || '';
+                const match = output.match(/Line\s+(\d+)\s+of\s+"([^"]+)"/);
+                if (match) {
+                    await this.handleSelectFrame(match[2], parseInt(match[1], 10));
+                    return;
+                }
+            } catch (error) {
+                console.error('Failed to locate node address:', error);
             }
         }
+
+        vscode.window.showWarningMessage('No source info available for this node');
     }
 
     private async handleLocate(symbol: string): Promise<void> {
@@ -239,10 +281,21 @@ export class AsyncInspectorPanel {
         }
     }
 
-    private async handleUpdateWhitelistCrates(enabledCrates: string[]): Promise<void> {
+    private async handleUpdateWhitelistCrates(
+        enabledCrates: string[],
+        functionSymbols?: string[],
+    ): Promise<void> {
         if (this._debugSession) {
-            await this._debugSession.customRequest('ardb-update-whitelist', { enabledCrates });
-            vscode.window.showInformationMessage(`Whitelist updated: ${enabledCrates.length} crate(s) enabled`);
+            // [ardb-apply-cardinality] functionSymbols 是用户逐个 Trace 的函数，
+            // 让 Python 侧在写完 crate 白名单后补装它们。
+            const resp: any = await this._debugSession.customRequest('ardb-update-whitelist', {
+                enabledCrates,
+                functionSymbols: functionSymbols ?? [],
+            });
+            const n = resp?.functionTraced ?? 0;
+            vscode.window.showInformationMessage(
+                `Whitelist updated: ${enabledCrates.length} crate(s)` +
+                (n ? `, ${n} function(s)` : ''));
         }
     }
 
@@ -319,11 +372,19 @@ export class AsyncInspectorPanel {
             root = {
                 type: rootNode.type,
                 cid: rootNode.cid,
+                task_ptr: (rootNode as any).task_ptr,
                 func: rootNode.func,
                 addr: rootNode.addr,
                 poll: rootNode.poll,
                 state: rootNode.state,
                 space: (rootNode as any).space,
+                file: rootNode.file,
+                fullname: rootNode.fullname,
+                line: rootNode.line,
+                // [ardb-proc-group]
+                pid: (rootNode as any).pid,
+                thread_id: (rootNode as any).thread_id,
+                process_name: (rootNode as any).process_name,
                 children: []
             };
             this._treeRoots.set(rootKey, root);
@@ -332,9 +393,120 @@ export class AsyncInspectorPanel {
             root.poll = rootNode.poll;
             root.state = rootNode.state;
             root.space = (rootNode as any).space;
+            // [ardb-proc-group]
+            root.pid = (rootNode as any).pid;
+            root.thread_id = (rootNode as any).thread_id;
+            root.process_name = (rootNode as any).process_name;
         }
 
         this.mergePathIntoTree(root, snapshot.path, rootIndex + 1);
+    }
+
+    /**
+     * [ardb-ended-render-2] 把 snapshot.ended_coros 里的协程并入树。
+     *
+     * 这些协程曾经被 poll 过，但停下时已经退出影子栈，不在 snapshot.path 上。
+     * 它们无法挂回原来的父链（父子关系已断），因此收进该 pid 的根节点列表：
+     * pid 已有根就复用第一个，没有就新建一个占位根承载。
+     *
+     * _treeRoots 的键是 root CID。占位根用负数键，避开真实 CID（恒为正）。
+     */
+    private mergeEndedCorosIntoTree(snapshot: SnapshotData): void {
+        const ended = (snapshot as any).ended_coros as Array<any> | undefined;
+        if (!Array.isArray(ended) || ended.length === 0) {
+            return;
+        }
+        // [ardb-ended-render-5] 判定依据只有一个：后端 ended_coros 是否含该 cid。
+        // 后端用影子栈（stack）判断"是否已结束"，而 snapshot.path 来自另一条
+        // 采集路径，两者可能不一致；不能拿 path 当"还活着"的证据。
+        const activeNodesByCid = new Map<number, TreeNode>();
+        const collectActive = (n: TreeNode) => {
+            if (n.cid !== null && n.cid !== undefined) {
+                activeNodesByCid.set(n.cid as number, n);
+            }
+            for (const c of n.children) collectActive(c);
+        };
+        for (const r of this._treeRoots.values()) collectActive(r);
+        // 每个 pid 挑一个承载根：优先已存在的同 pid 根，否则建占位根
+        // [ardb-placeholder-skip] 占位根只是承载已结束协程的容器，不能反过来
+        // 被当作该进程的活跃根（否则它会以「SYNC pipetest / Addr: 空」的形式
+        // 出现在树里）。建表时按 _placeholder 标记跳过。
+        const carrierByPid = new Map<number, TreeNode>();
+        for (const root of this._treeRoots.values()) {
+            if ((root as any)._placeholder === true) {
+                continue;
+            }
+            const rpid = (root as any).pid;
+            if (rpid !== undefined && rpid !== null && !carrierByPid.has(rpid)) {
+                carrierByPid.set(rpid, root);
+            }
+        }
+        for (const rec of ended) {
+            const cid = rec?.cid;
+            if (cid === null || cid === undefined) {
+                continue;
+            }
+            // 已在活跃树里：只打 ended 标记，不重复插入
+            const existingNode = activeNodesByCid.get(cid);
+            if (existingNode !== undefined) {
+                (existingNode as any).ended = true;
+                continue;
+            }
+            const pid = (rec.pid !== undefined && rec.pid !== null) ? rec.pid : 0;
+            // [ardb-ended-render-3] 显式判空，避免 TS 把 carrier 收窄成 undefined
+            let carrier: TreeNode | undefined = carrierByPid.get(pid);
+            if (carrier === undefined) {
+                // 负数键：真实 root CID 恒为正，不会冲突
+                const placeholderKey = -100000 - pid;
+                const existing = this._treeRoots.get(placeholderKey);
+                if (existing !== undefined) {
+                    carrier = existing;
+                } else {
+                    const created: TreeNode = {
+                        type: 'sync',
+                        cid: null,
+                        _placeholder: true,
+                        func: (rec.process_name || (pid === 0 ? 'kernel' : `进程 #${pid}`)),
+                        addr: '',
+                        poll: 0,
+                        state: 0,
+                        space: rec.space || 'kernel',
+                        file: '',
+                        fullname: '',
+                        line: 0,
+                        pid,
+                        process_name: rec.process_name || '',
+                        thread_id: rec.thread_id,
+                        children: [],
+                    };
+                    this._treeRoots.set(placeholderKey, created);
+                    carrier = created;
+                }
+                carrierByPid.set(pid, carrier);
+            }
+            const host: TreeNode = carrier;
+            if (host.children.some(c => c.cid === cid)) {
+                continue;
+            }
+            host.children.push({
+                type: rec.type || 'async',
+                cid,
+                task_ptr: rec.task_ptr,
+                func: rec.func || '',
+                addr: rec.addr || '',
+                poll: rec.poll ?? 0,
+                state: rec.state ?? 0,
+                space: rec.space || 'kernel',
+                ended: true,
+                file: rec.file || '',
+                fullname: rec.fullname || '',
+                line: rec.line ?? 0,
+                pid,
+                process_name: rec.process_name || '',
+                thread_id: rec.thread_id,
+                children: [],
+            } as any);
+        }
     }
 
     private mergePathIntoTree(
@@ -353,11 +525,20 @@ export class AsyncInspectorPanel {
                     child = {
                         type: node.type,
                         cid: node.cid,
+                        task_ptr: (node as any).task_ptr,
                         func: node.func,
                         addr: node.addr,
                         poll: node.poll,
                         state: node.state,
                         space: (node as any).space,
+                            ended: (node as any).ended === true, // [ardb-seen-coros-3]
+                        file: node.file,
+                        fullname: node.fullname,
+                        line: node.line,
+                        // [ardb-proc-group]
+                        pid: (node as any).pid,
+                        thread_id: (node as any).thread_id,
+                        process_name: (node as any).process_name,
                         children: [],
                     };
                     current.children.push(child);
@@ -366,6 +547,10 @@ export class AsyncInspectorPanel {
                     child.poll = node.poll;
                     child.state = node.state;
                     child.space = (node as any).space;
+                    // [ardb-proc-group]
+                    child.pid = (node as any).pid;
+                    child.thread_id = (node as any).thread_id;
+                    child.process_name = (node as any).process_name;
                 }
                 current = child;
             } else {
@@ -376,11 +561,20 @@ export class AsyncInspectorPanel {
                     child = {
                         type: node.type,
                         cid: null,
+                        task_ptr: (node as any).task_ptr,
                         func: node.func,
                         addr: node.addr,
                         poll: node.poll,
                         state: node.state,
                         space: (node as any).space,
+                            ended: (node as any).ended === true, // [ardb-seen-coros-3]
+                        file: node.file,
+                        fullname: node.fullname,
+                        line: node.line,
+                        // [ardb-proc-group]
+                        pid: (node as any).pid,
+                        thread_id: (node as any).thread_id,
+                        process_name: (node as any).process_name,
                         children: [],
                     };
                     current.children.push(child);
@@ -415,7 +609,7 @@ export class AsyncInspectorPanel {
                     <div class="toolbar">
                         <button id="resetBtn" class="btn">Reset</button>
                         <button id="genWhitelistBtn" class="btn">Gen Whitelist</button>
-                        <button id="snapshotBtn" class="btn">Snapshot</button>
+                        <button id="exportBtn" class="btn" title="Export the logical call chains of this session as JSON for AI consumption">Export JSON</button>
                     </div>
                     <div class="main-content">
                         <div class="tree-panel">
@@ -425,7 +619,7 @@ export class AsyncInspectorPanel {
                         <div class="side-panel">
                             <div class="trace-root-section">
                                 <h3>Trace Root</h3>
-                                <div id="traceRootDisplay" class="trace-root-display">No trace root set. Use "Trace" button in whitelist to set.</div>
+                                <div id="traceRootDisplay" class="trace-root-display">Optional. Coroutines are traced automatically; setting a root only narrows the view.</div>
                             </div>
                             <div class="whitelist-section">
                                 <h3>Whitelist</h3>
@@ -457,10 +651,24 @@ export class AsyncInspectorPanel {
 interface TreeNode {
     type: 'async' | 'sync';
     cid: number | null;
+    // [ardb-task-ptr-frontend] 方案 §7.3：task 指针是协程的一等身份，cid 退为辅助
+    task_ptr?: string;
     func: string;
     addr: string;
     poll: number;
     state: number | string;
     space?: 'kernel' | 'user' | 'unknown';
+    ended?: boolean; // [ardb-seen-coros-3] 曾经出现过、现已结束
+    file?: string;
+    fullname?: string;
+    line?: number;
+    // [ardb-proc-group] 进程归属，用于前端分组
+    pid?: number;
+    process_name?: string;
+    // [ardb-threadid-frontend] 方案 §5.2：只保留当前所在核（快照的 thread_id）
+    thread_id?: number;
+    // [ardb-placeholder-skip-2] 承载已结束协程的占位根标记；这类节点不是真实协程，
+    // 不能被当作进程的活跃根，也不应渲染成节点。
+    _placeholder?: boolean;
     children: TreeNode[];
 }
