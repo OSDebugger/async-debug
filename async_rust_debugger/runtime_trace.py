@@ -196,23 +196,6 @@ def _get_or_make_coro_id(poll_sym: str, this_ptr: int):
     return cid, False
 
 
-def _find_nearby_coro(poll_sym: str, this_ptr: int, max_offset: int = 128) -> int | None:
-    """
-    Search for an existing CID whose (poll_sym, stored_ptr) has the same
-    poll_sym and a stored_ptr within ±max_offset of this_ptr.
-
-    This handles the case where Pin/reference wrapping introduces a small
-    pointer offset for the same underlying coroutine instance.
-
-    Returns the matching CID, or None if no nearby match is found.
-    """
-    if not this_ptr:
-        return None
-    for (sym, stored_ptr), cid in _CO_BY_KEY.items():
-        if sym == poll_sym and abs(int(stored_ptr) - int(this_ptr)) <= max_offset:
-            return cid
-    return None
-
 def _push_coro(cid: int) -> int:
     tid = _thread_id()
     st = _TLS_STACK.setdefault(tid, [])
@@ -236,7 +219,8 @@ def _push_coro(cid: int) -> int:
         if prev_sym:
             try:
                 active = False
-                f = gdb.selected_frame()
+                # The incoming poll is not its own caller.
+                f = gdb.selected_frame().older()
                 for _ in range(60):
                     if not f:
                         break
@@ -526,14 +510,8 @@ def _read_ptr(addr: int) -> int:
     return struct.unpack("<I", mem)[0]
 
 def _reg_u64(name: str) -> int:
-    val = int(gdb.parse_and_eval(f"${name}"))
-    # Mask to unsigned — GDB may return negative Python ints for addresses
-    # with the high bit set (e.g. RISC-V kernel pointers above 0x80000000...).
-    # Without this, hex(this_ptr) produces negative hex strings like
-    # "-0x3f7fcae370" which the TS-side parseAddr can't classify as kernel/user.
-    ps = _ptr_size()
-    mask = (1 << (ps * 8)) - 1
-    return val & mask
+    return _normalize_addr(int(gdb.parse_and_eval(f"${name}")))
+
 
 def _arg_reg() -> str:
     """Return the register name for the first C argument on the current architecture."""
@@ -633,10 +611,14 @@ def _find_pc_function_name(addr: int) -> str | None:
     except Exception:
         return None
 
-def _function_range() -> tuple[int, int] | None:
-    blk = gdb.selected_frame().block()
+def _function_block(blk):
     while blk is not None and blk.function is None:
         blk = blk.superblock
+    return blk
+
+
+def _function_range() -> tuple[int, int] | None:
+    blk = _function_block(gdb.selected_frame().block())
     if blk is None or blk.start is None or blk.end is None:
         return None
     return (int(blk.start), int(blk.end))
@@ -966,7 +948,7 @@ def _read_env_state(poll_sym: str, this_ptr: int):
 
     return "N/A"
 
-def _try_read_awaitee_from_current_poll(poll_sym: str):
+def _try_read_awaitee_from_current_poll(poll_sym: str, env_ptr: int):
     env_type_name = _pollsym_to_envtype(poll_sym)
     if not env_type_name:
         return None
@@ -974,12 +956,6 @@ def _try_read_awaitee_from_current_poll(poll_sym: str):
     try:
         env_t = gdb.lookup_type(env_type_name)
     except gdb.error:
-        return None
-
-    # x86_64 SysV: rdi = env ptr
-    try:
-        env_ptr = _reg_u64(_arg_reg())
-    except Exception:
         return None
 
     if env_ptr == 0:
@@ -1282,107 +1258,66 @@ def _load_async_symbol_set_from_grouped():
         pass
 
 
-def _extract_raw_ptr(val: gdb.Value, depth: int = 0) -> int:
-    """
-    Recursively unwrap a GDB value to extract the raw memory address.
-
-    Handles common Rust wrapper types:
-      - Pin<P>      → struct with '__pointer' or 'pointer' field
-      - Box<T>      → struct with 'pointer' field (Unique) containing '*mut T'
-      - &mut T / &T → TYPE_CODE_REF / TYPE_CODE_RVALUE_REF
-      - *mut T / *const T → TYPE_CODE_PTR
-      - Unique<T>   → struct with 'pointer' field (NonNull) → inner '*const T'
-      - NonNull<T>  → struct with 'pointer' field → '*const T'
-
-    Recursion depth is capped to avoid infinite loops on pathological types.
-    """
-    if depth > 8:
-        return int(val) if val else 0
-
-    try:
+def _extract_raw_ptr(val: gdb.Value) -> int:
+    """Only unwrap typed pointers and Rust pointer wrappers, never scalars."""
+    for _ in range(8):
         ty = val.type.strip_typedefs()
-        code = ty.code
-
-        # Pointer or reference — this is what we want
-        if code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
-            result = int(val)
-            return result if result > 0xffff else 0
-
-        # Struct — drill into known wrapper fields
-        if code == gdb.TYPE_CODE_STRUCT:
-            # Try well-known inner-pointer field names in priority order
-            for field_name in ('__pointer', 'pointer', 'data', 'inner', 'value'):
-                try:
-                    inner = val[field_name]
-                    result = _extract_raw_ptr(inner, depth + 1)
-                    if result > 0xffff:  # looks like a valid pointer
-                        return result
-                except Exception:
-                    pass
-
-            # Generic single-field struct (common in Rust newtypes)
-            try:
-                fields = ty.fields()
-                if len(fields) == 1:
-                    inner = val[fields[0].name]
-                    result = _extract_raw_ptr(inner, depth + 1)
-                    if result > 0xffff:
-                        return result
-            except Exception:
-                pass
-
-        # Fallback — direct integer conversion
-        result = int(val)
-        return result if result > 0xffff else 0
-    except Exception:
-        return 0
-
-
-def _read_env_ptr_from_frame(frame, max_retries: int = 3) -> int:
-    """Extract async env ptr from a GDB frame, retrying on garbage.
-
-    On JTAG/OpenOCD targets, register and memory reads can return stale or
-    zeroed values due to DMI timeouts.  We retry with cache flush to give
-    the hardware another chance.
-
-    Returns 0 if all attempts yield an invalid pointer.
-    """
-    for attempt in range(max_retries):
-        this_ptr = 0
-        try:
-            frame.select()
-            block = frame.block()
-            for sym in block:
-                if sym.is_argument:
-                    val = frame.read_var(sym)
-                    this_ptr = _extract_raw_ptr(val)
-                    break
-        except Exception:
-            pass
-
-        if this_ptr:
-            return this_ptr
-
-        # Fallback: read the frame's saved argument register
-        try:
-            frame.select()
-            reg_val = frame.read_register(_arg_reg())
-            if reg_val is not None:
-                this_ptr = _extract_raw_ptr(reg_val)
-        except Exception:
-            pass
-
-        if this_ptr:
-            return this_ptr
-
-        # Garbage or zero: flush GDB caches and retry
-        if attempt < max_retries - 1:
-            try:
-                gdb.execute("maintenance flush register-cache")
-            except Exception:
-                pass
-
+        if val.is_optimized_out:
+            return 0
+        if ty.code in (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
+            val = val.referenced_value().address
+            if val is None:
+                return 0
+            continue
+        if ty.code == gdb.TYPE_CODE_PTR:
+            return _normalize_addr(int(val))
+        if ty.code != gdb.TYPE_CODE_STRUCT:
+            return 0
+        fields = ty.fields()
+        if len(fields) != 1 or not fields[0].name:
+            return 0
+        val = val[fields[0].name]
     return 0
+
+
+def _read_env_ptr_from_frame(frame) -> int:
+    """Away from entry only DWARF can tell us where the receiver lives."""
+    try:
+        block = _function_block(frame.block())
+        if block:
+            for sym in block:
+                if sym.is_argument and sym.name in ("self", "__self", "__closure"):
+                    return _extract_raw_ptr(frame.read_var(sym))
+    except (gdb.error, RuntimeError, ValueError, TypeError):
+        pass
+    return 0
+
+
+def _poll_entry_location(symbol: str) -> str:
+    """GDB's normal symbol breakpoint skips the prologue, which may reuse arg0."""
+    if symbol.startswith("*") or not gdb.selected_inferior().pid:
+        return symbol
+    try:
+        rest, locations = gdb.decode_line(symbol)
+        if not rest and locations and len(locations) == 1:
+            block = _function_block(gdb.block_for_pc(locations[0].pc))
+            if block and block.function.name == symbol:
+                # Rust parses high kernel literals as i128 without a suffix.
+                suffix = "u64" if gdb.current_language() == "rust" else ""
+                return f"*{block.start:#x}{suffix}"
+    except (gdb.error, RuntimeError, ValueError):
+        pass
+    # Keep multi-location and pending breakpoints symbolic.
+    return symbol
+
+
+def _poll_env_ptr(exact_entry: bool) -> int:
+    if not exact_entry:
+        frame = gdb.selected_frame()
+        block = _function_block(frame.block())
+        if not block or frame.pc() != block.start:
+            return _read_env_ptr_from_frame(frame)
+    return _reg_u64(_arg_reg())
 
 
 def _callee_candidates(addr: int) -> list[str]:
@@ -1496,7 +1431,10 @@ def _breakpoint_allowed(program: str) -> bool:
 
 class PollEntryBP(gdb.Breakpoint):
     def __init__(self, location: str, poll_sym: str | None, internal: bool, temporary: bool = False, program: str = ""):
-        super().__init__(location, type=gdb.BP_BREAKPOINT, internal=internal, temporary=temporary)
+        self.original_location = location
+        entry = _poll_entry_location(location)
+        self.exact_entry = entry != location
+        super().__init__(entry, type=gdb.BP_BREAKPOINT, internal=internal, temporary=temporary)
         self.silent = True
         self.poll_sym = poll_sym or ""
         self.internal = internal
@@ -1523,7 +1461,7 @@ class PollEntryBP(gdb.Breakpoint):
         # ---- coro context enter (best-effort) ----
         tid = _thread_id()
         try:
-            this_ptr = _reg_u64(_arg_reg())   # x86_64 SysV: first arg (env ptr)
+            this_ptr = _poll_env_ptr(self.exact_entry)
         except Exception:
             this_ptr = 0
 
@@ -1574,7 +1512,7 @@ class PollEntryBP(gdb.Breakpoint):
 
         # awaitee line (no output dedup)
         if self.poll_sym:
-            awa = _try_read_awaitee_from_current_poll(self.poll_sym)
+            awa = _try_read_awaitee_from_current_poll(self.poll_sym, this_ptr)
             if awa is not None:
                 awa_ty, _awa_val = awa
                 _log_ard(f"[ARD]{indent} awa[coro#{cid} poll#{seq}] {fn} -> {awa_ty}") # 使用默认的 False
@@ -1912,51 +1850,23 @@ class ARDGenWhitelistCommand(gdb.Command):
             gdb.write(f"[ARD] gen_default_whitelist failed: {e}\n")
 
 class ARDGetSnapshotCommand(gdb.Command):
-    """
-    Get a mixed-mode snapshot of the current call stack, including 
-    asynchronous coroutines and synchronous function calls.
-    Usage: ardb-get-snapshot
-    """
+    """Return the current thread's tracked poll path without inferring new instances."""
+
     def __init__(self):
         super().__init__("ardb-get-snapshot", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
         tid = _thread_id()
-        stack = _TLS_STACK.get(tid, [])
-        
-        snapshot = {
-            "thread_id": tid,
-            "path": []
-        }
+        snapshot = {"thread_id": tid, "path": []}
 
-        # B': empty shadow stack means we are stopped in sync code (no traced
-        # poll active).  Do not fabricate a logical tree from the physical
-        # stack; flag it so the panel notifies instead of rendering.
-        if not stack:
-            snapshot["no_async"] = True
-            json_output = json.dumps(snapshot) + "\n"
-            gdb.write(json_output)
-            # 必须同样写文件：否则 DA 读到上一次会话残留的旧 snapshot，
-            # F5 新会话会渲染旧树（stale-tree bug）。
-            temp_dir = os.environ.get("ASYNC_RUST_DEBUGGER_TEMP_DIR")
-            if temp_dir:
-                snapshot_path = os.path.join(os.getcwd(), temp_dir, "ardb_snapshot.json")
-                try:
-                    with open(snapshot_path, "w", encoding="utf-8") as f:
-                        f.write(json_output)
-                except Exception:
-                    pass
-            return
-        
-        # 1. Extract the shadow stack (traced coroutines and functions)
-        top_async_func = ""
-        for cid in stack:
-            poll_sym, this_ptr = _CO_META.get(cid, ("<unknown>", 0))
-            seq = _CO_POLL_SEQ.get(cid, 0)
-            top_async_func = poll_sym
-
-            node_type = "async" if _is_async_symbol(poll_sym) else "sync"
-
+        # Only poll probes establish identity. A stop inside an untracked
+        # callee still belongs to its nearest tracked ancestor.
+        for cid in _TLS_STACK.get(tid, ()):
+            # Restored state can be incomplete. Never invent a poll count.
+            seq = _CO_POLL_SEQ.get(cid)
+            if not seq or cid not in _CO_META:
+                continue
+            poll_sym, this_ptr = _CO_META[cid]
             state_val = _read_env_state(poll_sym, this_ptr)
 
             # Try to get source location for this async function
@@ -1975,7 +1885,7 @@ class ARDGetSnapshotCommand(gdb.Command):
                 pass
 
             snapshot["path"].append({
-                "type": node_type,
+                "type": "async",
                 "cid": cid,
                 "func": poll_sym,
                 "addr": hex(this_ptr),
@@ -1985,150 +1895,11 @@ class ARDGetSnapshotCommand(gdb.Command):
                 "fullname": async_fullname,
                 "line": async_line
             })
-            
-        # 2. Extract the physical stack tail (frames above the top traced function).
-        #    When the shadow stack is EMPTY (e.g. stopped in sync code, or before
-        #    the first poll of an async fn), fall back to the full physical stack
-        #    so the tree still shows the complete call chain — top_async_func is
-        #    "" in that case, so every frame is appended (async/sync classified).
-        phys_tail = []
-        shadow_cids = set(stack)  # CIDs already on the shadow stack
-        try:
-            saved_frame = gdb.selected_frame()
-            frame = saved_frame
-            frame_count = 0
-            MAX_PHYS_FRAMES = 40
-            while frame and frame_count < MAX_PHYS_FRAMES:
-                frame_count += 1
-                fname = frame.name()
 
-                # Stop if we reach the entry of the top traced function
-                # to avoid duplication with the shadow stack
-                if fname == top_async_func:
-                    break
+        if not snapshot["path"]:
+            snapshot["no_async"] = True
 
-                if fname:
-                    frame_type = "async" if _is_async_symbol(fname) else "sync"
-
-                    # Get source location from the frame
-                    phys_file = ""
-                    phys_fullname = ""
-                    phys_line = 0
-                    try:
-                        sal = frame.find_sal()
-                        if sal and sal.symtab:
-                            phys_file = sal.symtab.filename or ""
-                            phys_fullname = sal.symtab.fullname() if hasattr(sal.symtab, 'fullname') else phys_file
-                            phys_line = sal.line or 0
-                    except Exception:
-                        pass
-
-                    node_cid = None
-                    node_poll = 0
-                    node_state = "NON-ASYNC"
-                    node_addr = hex(frame.pc())
-
-                    if frame_type == "async":
-                        # Retry-aware env ptr extraction (JTAG DMI reads may
-                        # timeout and return garbage on first attempt).
-                        node_state = "N/A"
-                        this_ptr = _read_env_ptr_from_frame(frame)
-
-                        # Defer CID assignment; identity is resolved later
-                        # from the shadow stack (C'), not from this read.
-                        phys_tail.append({
-                            "type": frame_type,
-                            "cid": None,
-                            "func": fname,
-                            "addr": node_addr,
-                            "poll": 0,
-                            "state": node_state,
-                            "file": phys_file,
-                            "fullname": phys_fullname,
-                            "line": phys_line,
-                            "_this_ptr": this_ptr,
-                            "_fname": fname,
-                        })
-                        frame = frame.older()
-                        continue
-
-                    phys_tail.append({
-                        "type": frame_type,
-                        "cid": node_cid,
-                        "func": fname,
-                        "addr": node_addr,
-                        "poll": node_poll,
-                        "state": node_state,
-                        "file": phys_file,
-                        "fullname": phys_fullname,
-                        "line": phys_line
-                    })
-                frame = frame.older()
-
-            # Restore the originally selected frame
-            try:
-                saved_frame.select()
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-        # Assign CIDs to deferred async frames in outermost-first order
-        # (reversed phys_tail), so CID numbers increase monotonically with
-        # call depth.  Without this deferred pass, the innermost-first
-        # walk would assign smaller CIDs to deeper frames, reversing the
-        # natural nesting order.
-        for item in reversed(phys_tail):
-            fname = item.pop("_fname", None)
-            this_ptr = item.pop("_this_ptr", 0)
-            if not fname:
-                continue
-            # C': authoritative identity is the shadow stack (poll-entry),
-            # matched by poll symbol.  Reuse its CID so one logical instance
-            # stays one node and keeps its poll count.  Such a physical frame
-            # duplicates a shadow entry and is dropped from the path below.
-            cid_reuse = None
-            for scid in stack:
-                sym, sptr = _CO_META.get(scid, (None, 0))
-                if sym == fname:
-                    cid_reuse = scid
-                    if sptr:
-                        this_ptr = sptr
-                    break
-            if cid_reuse is not None:
-                item["_dup_shadow"] = True
-                item["cid"] = cid_reuse
-                item["poll"] = _CO_POLL_SEQ.get(cid_reuse, 0)
-                item["addr"] = hex(this_ptr)
-                item["state"] = _read_env_state(fname, this_ptr)
-                continue
-            if not this_ptr:
-                continue
-            try:
-                cid_phys, is_new = _get_or_make_coro_id(fname, this_ptr)
-                if is_new:
-                    nearby = _find_nearby_coro(fname, this_ptr)
-                    if nearby is not None and nearby != cid_phys:
-                        key_new = (fname, int(this_ptr))
-                        _CO_BY_KEY.pop(key_new, None)
-                        _CO_META.pop(cid_phys, None)
-                        _CO_POLL_SEQ.pop(cid_phys, None)
-                        cid_phys = nearby
-                if cid_phys not in shadow_cids:
-                    item["cid"] = cid_phys
-                    item["poll"] = _CO_POLL_SEQ.get(cid_phys, 0)
-                    item["addr"] = hex(this_ptr)
-                    item["state"] = _read_env_state(fname, this_ptr)
-            except Exception:
-                pass
-
-        # Physical frames are captured in reverse order (deepest first),
-        # so we reverse them before appending to the path.
-        snapshot["path"].extend(
-            it for it in reversed(phys_tail) if not it.get("_dup_shadow")
-        )
-            
-        # Output pure JSON for the Debug Adapter
+        # Empty snapshots must also overwrite the previous session's file.
         json_output = json.dumps(snapshot) + "\n"
         gdb.write(json_output)
         
@@ -2332,7 +2103,7 @@ class ARDSaveTraceStateCommand(gdb.Command):
         for bp in list(_CREATED_BPS):
             if isinstance(bp, PollEntryBP):
                 poll_entries.append(
-                    (str(bp.location), bp.poll_sym, bp.internal, getattr(bp, "program", ""))
+                    (bp.original_location, bp.poll_sym, bp.internal, getattr(bp, "program", ""))
                 )
 
         _DIAG_LOG(f"[DIAG]   saving {len(poll_entries)} PollEntryBP entries")
