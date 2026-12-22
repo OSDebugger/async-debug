@@ -37,6 +37,7 @@ export enum OSEvents {
 	AT_KERNEL_TO_USER_BORDER,
 	AT_USER,
 	AT_USER_TO_KERNEL_BORDER,
+	USER_RETURN_CONFIRMED,
 }
 
 export enum DebuggerActions {
@@ -63,6 +64,11 @@ export const OSStateMachine: OSStateMachine = {
 					actions: [
 						{ type: DebuggerActions.check_stop_in_kernel },
 					]
+				},
+				// The return probe has already observed the restored user PC.
+				[OSEvents.USER_RETURN_CONFIRMED]: {
+					target: OSStates.user,
+					actions: [{ type: DebuggerActions.low_level_switch_breakpoint_group_to_high_level }]
 				},
 				[OSEvents.AT_KERNEL_TO_USER_BORDER]: {
 					target: OSStates.kernel_single_step_to_user,

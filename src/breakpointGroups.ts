@@ -32,6 +32,8 @@ export function computeActiveSetDiff(prev: Set<string>, next: Set<string>): { in
 }
 
 export interface IBreakpointGroupsSession {
+	singleUserSymbols?: boolean;
+	onSwitchFailure?(): void;
 	miDebugger: IDebuggerBackend;
 	filePathToBreakpointGroupNames: FunctionString;
 	breakpointGroupNameToDebugFilePaths: FunctionString;
@@ -52,6 +54,23 @@ export interface IBreakpointGroupsSession {
 	tsDiag?(msg: string): void;
 	// OS-mode profiling (experiment B), null when disabled.
 	osProfiler?: OsProfiler | null;
+}
+
+// user_return 的入口仍保留上一次陷入时的 sepc。每个 GDB 会话只解析一次，
+// 切组重装时复用地址，保留原函数名供状态机匹配。
+export const RISCV_USER_RETURN = 'taskctx::arch::riscv::TrapFrame::user_return';
+const resolvedReturns = new WeakSet<IDebuggerBackend>();
+
+export async function insertBorder(backend: IDebuggerBackend, name: string): Promise<[boolean, Breakpoint]> {
+	let raw = name;
+	if (name === RISCV_USER_RETURN) {
+		if (!resolvedReturns.has(backend)) {
+			await backend.sendCliCommand('python import async_rust_debugger.user_return as ur; ur.resolve()');
+			resolvedReturns.add(backend);
+		}
+		raw = '*$ardb_user_return';
+	}
+	return backend.addBreakPoint({ raw, condition: '' });
 }
 
 export class Border {
@@ -154,7 +173,7 @@ export class BreakpointGroups {
 	protected nextBreakpointGroup: string;
 	protected readonly session: IBreakpointGroupsSession;
 	// Tracks symbol files already loaded into GDB via add-symbol-file.
-	// We never unload them so that breakpoints from all groups stay active simultaneously.
+	// Single-user targets evict the previous user ELF only when another program takes over.
 	private loadedSymbolFiles: Set<string> = new Set();
 	// Stores user_to_kernel function-based borders so they can be injected into user groups
 	// that are created after the borders are registered (e.g. on first setBreakpoints call).
@@ -263,23 +282,34 @@ export class BreakpointGroups {
 		// (break-delete by function name is not supported by GDB, and the stored
 		// gdbNumber was reset before the delete could run).
 
-		// 2. Symbol files are resident: loaded once on first need, never removed.
-		//    （符号常驻——每文件仅首次需要时 addSymbolFile 一次，永不 remove。）
+		// 2. Returning to the kernel (empty list) keeps user symbols resident.
 		const newSymbolFiles: SymbolFileEntry[] = eval(this.session.breakpointGroupNameToDebugFilePaths)(newGroupName);
 
 		const toPath = (e: SymbolFileEntry) => typeof e === 'string' ? e : e.path;
 		const toTextAddr = (e: SymbolFileEntry) => typeof e === 'string' ? undefined : e.textAddr;
 
-		// 首次加载：只 add 尚未加载过的文件；loadedSymbolFiles 只增不减。
+		const wanted = new Set(newSymbolFiles.map(toPath));
+		const obsolete = this.session.singleUserSymbols && wanted.size
+			? computeActiveSetDiff(this.loadedSymbolFiles, wanted).remove : [];
 		const filesToAdd = newSymbolFiles.filter(e => !this.loadedSymbolFiles.has(toPath(e)));
 
 		return Promise.all([...clearOldPromises, ...clearOldFuncBorderPromises])
 			.then(() => {
 				this.session.osProfiler?.markStep(profCtx, 'clear_bps');
+				return Promise.all(obsolete.map(async file => {
+					if (!await this.session.miDebugger.removeSymbolFile(file)) {
+						throw new Error('Cannot remove overlapping user symbols: ' + file);
+					}
+					this.loadedSymbolFiles.delete(file);
+				}));
+			})
+			.then(() => {
 				return Promise.all(filesToAdd.map(f =>
 					this.session.miDebugger.addSymbolFile(toPath(f), toTextAddr(f)).then((ok) => {
 						if (ok) this.loadedSymbolFiles.add(toPath(f));
+						else if (this.session.singleUserSymbols) throw new Error("Cannot load " + toPath(f));
 					}).catch(err => {
+						if (this.session.singleUserSymbols) throw err;
 						console.error('[ardb] addSymbolFile failed:', err);
 					})
 				));
@@ -312,9 +342,12 @@ export class BreakpointGroups {
 				// Also re-insert new group's function-name border breakpoints into GDB
 				const newFuncBorderPromises = (this.groups[newIndex].borders ?? [])
 					.filter(b => b.function !== undefined)
-					.map(b => this.session.miDebugger.addBreakPoint({ raw: b.function!, condition: '' })
-						.then(([ok, brk]) => { if (ok && brk?.id) b.gdbNumber = brk.id; })
-						.catch(() => { })
+					.map(b => insertBorder(this.session.miDebugger, b.function!)
+						.then(([ok, brk]) => {
+							if (!ok || !brk?.id) throw new Error('Missing border ' + b.function);
+							b.gdbNumber = brk.id;
+						})
+						.catch(err => { if (this.session.singleUserSymbols) throw err; })
 					);
 
 				// NOTE: function-name hook breakpoints are not re-inserted here —
@@ -397,6 +430,11 @@ export class BreakpointGroups {
 			.catch(err => {
 				this.session.osProfiler?.endSwitch(profCtx);
 				console.error('[ardb] updateCurrentBreakpointGroup failed:', err);
+				if (this.session.singleUserSymbols) {
+					this.session.showInformationMessage('[ARD] 切换失败，目标已暂停：' + String(err));
+					this.session.onSwitchFailure?.();
+					return;
+				}
 				if (continueAfterUpdate) {
 					this.session.miDebugger.continue();
 				}

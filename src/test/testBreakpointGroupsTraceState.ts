@@ -123,7 +123,28 @@ async function testUpdateWithSaveRestore(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Summary
 // ---------------------------------------------------------------------------
+async function testSymbolLifetime(singleUserSymbols: boolean) {
+    const backend = new MockBackend();
+    const files: string[] = [];
+    backend.addSymbolFile = async file => { files.push('+' + file); return true; };
+    backend.removeSymbolFile = async file => { files.push('-' + file); return true; };
+    const groups = new BreakpointGroups('kernel', {
+        singleUserSymbols, miDebugger: backend,
+        filePathToBreakpointGroupNames: '(fp => [fp])',
+        breakpointGroupNameToDebugFilePaths: '(gn => gn === "kernel" ? [] : [gn])',
+        showInformationMessage: () => {}, onBreakpointsRestored: () => {},
+    }, 'a');
+    for (const group of ['a', 'kernel', 'a', 'kernel', 'b', 'kernel', 'a']) {
+        groups.updateCurrentBreakpointGroup(group, false);
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert(files.join() === (singleUserSymbols ? '+a,-a,+b,-b,+a' : '+a,+b'),
+        'symbol lifetime: ' + files.join());
+}
+
 async function main() {
+    await testSymbolLifetime(true);
+    await testSymbolLifetime(false);
     await testUpdateWithSaveRestore();
 
     console.log(`\nResults: ${passed} passed, ${failed} failed, ${passed + failed} total`);

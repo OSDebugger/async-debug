@@ -1,0 +1,67 @@
+{
+  "type": "ardb",
+  "request": "attach",
+  "name": "K3: 跨特权级协同调试 (user_boot)",
+  "cwd": "${workspaceFolder}",
+  "target": "localhost:3333",
+  "gdbpath": "gdb-multiarch",
+  "executable": "${workspaceFolder}/../async-os_images/k3/user_boot.elf",
+  "stopAtConnect": false,
+  "autorun": [
+    "set breakpoint auto-hw off",
+    "monitor adapter speed 1000",
+    "set language c",
+    "set trust-readonly-sections on",
+    "set breakpoint always-inserted on",
+    "set $ardb_k3_timer_ticks = 6000000",
+    "set print frame-arguments none"
+  ],
+  "program_counter_id": 32,
+  "first_breakpoint_group": "kernel",
+  "second_breakpoint_group": "pipetest",
+  "kernel_memory_ranges": [
+    [
+      "0xffffffc000000000",
+      "0xffffffffffffffff"
+    ]
+  ],
+  "user_memory_ranges": [
+    [
+      "0x0000000000000000",
+      "0x0000004000000000"
+    ]
+  ],
+  "border_breakpoints": [
+    {
+      "function": "taskctx::arch::riscv::TrapFrame::user_return",
+      "direction": "kernel_to_user"
+    },
+    {
+      "function": "trampoline::task_api::user_task_top::{async_fn#0}",
+      "direction": "user_to_kernel"
+    }
+  ],
+  "hook_breakpoints": [
+    {
+      "breakpoint": {
+        "function": "trampoline::executor_api::init_user"
+      },
+      "behavior": {
+        "functionArguments": "",
+        "functionBody": "try { await this.miDebugger.captureConsoleOutput('set language c'); const out = await this.miDebugger.captureConsoleOutput('x/s *((unsigned long long*)(args.buf.inner.ptr.pointer.pointer)+1)'); const m = /0x[0-9a-f]+:\\s*\"(.*)\"/.exec(out); return m ? m[1] : 'user'; } catch(e) { return 'user'; }",
+        "isAsync": true
+      }
+    }
+  ],
+  "filePathToBreakpointGroupNames": {
+    "functionArguments": "filepath",
+    "functionBody": "const m = /user_apps\\/([^\\/]+)\\//.exec(filepath); if (m) return [m[1]]; return ['kernel'];",
+    "isAsync": false
+  },
+  "breakpointGroupNameToDebugFilePaths": {
+    "functionArguments": "groupName",
+    "functionBody": "if (groupName === 'kernel') return []; const fs = require('fs'); const path = require('path'); const dir = 'user_apps/target/riscv64gc-unknown-linux-musl/release/'; if (fs.existsSync(dir)) { const files = fs.readdirSync(dir).filter(f => f === groupName); if (files.length > 0) return [path.join(dir, files[0])]; } return [path.join(dir, groupName)];",
+    "isAsync": false
+  },
+  "singleUserSymbols": true
+}

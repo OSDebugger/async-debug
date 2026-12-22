@@ -1,0 +1,35 @@
+r3
+[ARD-PROFILE] === stop() cost report ===
+[ARD-PROFILE] poll_entry: 2 hits, avg=582845.5us, max=740721.3us, total=1.166s
+[ARD-PROFILE]   dist: <0.1ms=0 0.1-1ms=0 1-10ms=0 >10ms=2
+[ARD-PROFILE]   | awaitee: 2 calls, avg=292176.0us, total=0.584s
+[ARD-PROFILE]   | coro_setup: 2 calls, avg=184001.3us, total=0.368s
+[ARD-PROFILE]   | callsite_install: 2 calls, avg=106433.4us, total=0.213s
+[ARD-PROFILE]   | log_poll: 2 calls, avg=208.5us, total=0.000s
+[ARD-PROFILE] call_site: no hits
+[ARD-PROFILE] pop_on_return: no hits
+[ARD-PROFILE] ALL: 2 stops, total python stop() time=1.166s
+
+r6
+[ARD-PROFILE] === stop() cost report ===
+[ARD-PROFILE] poll_entry: 2 hits, avg=1581159.0us, max=2005971.3us, total=3.162s
+[ARD-PROFILE]   dist: <0.1ms=0 0.1-1ms=0 1-10ms=0 >10ms=2
+[ARD-PROFILE]   | awaitee: 2 calls, avg=794391.9us, total=1.589s
+[ARD-PROFILE]   | coro_setup: 2 calls, avg=507307.8us, total=1.015s
+[ARD-PROFILE]   | callsite_install: 2 calls, avg=279198.6us, total=0.558s
+[ARD-PROFILE]   | log_poll: 2 calls, avg=230.5us, total=0.000s
+[ARD-PROFILE] call_site: no hits
+[ARD-PROFILE] pop_on_return: no hits
+[ARD-PROFILE] ALL: 2 stops, total python stop() time=3.162s
+
+r7
+[ARD-PROFILE] === stop() cost report ===
+[ARD-PROFILE] poll_entry: 4 hits, avg=555796.0us, max=741251.2us, total=2.223s
+[ARD-PROFILE]   dist: <0.1ms=0 0.1-1ms=0 1-10ms=0 >10ms=4
+[ARD-PROFILE]   | awaitee: 4 calls, avg=255714.4us, total=1.023s
+[ARD-PROFILE]   | coro_setup: 4 calls, avg=238828.5us, total=0.955s
+[ARD-PROFILE]   | callsite_install: 4 calls, avg=59485.6us, total=0.238s
+[ARD-PROFILE]   | log_poll: 4 calls, avg=1739.3us, total=0.007s
+[ARD-PROFILE] call_site: no hits
+[ARD-PROFILE] pop_on_return: no hits
+[ARD-PROFILE] ALL: 4 stops, total python stop() time=2.223s

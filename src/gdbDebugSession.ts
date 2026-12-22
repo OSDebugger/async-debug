@@ -25,6 +25,8 @@ import {
     HookBreakpointJSONFriendly,
     IBreakpointGroupsSession,
     IDebuggerBackend,
+    insertBorder,
+    RISCV_USER_RETURN,
     toFunctionString,
 } from './breakpointGroups';
 import {
@@ -45,6 +47,7 @@ import { OsProfiler, SingleStepCtx } from './osProfiler';
 // ---------------------------------------------------------------------------
 
 export interface SnapshotData {
+    program?: string; // CIDs are allocated independently per breakpoint group.
     thread_id: number;
     /** Set when the shadow stack is empty (stopped in sync code): no logical
      *  tree is produced; the panel should notify rather than render. */
@@ -96,6 +99,7 @@ export interface AttachRequestArguments extends DebugProtocol.AttachRequestArgum
     executable?: string;      // path to ELF for debug symbols
     autorun?: string[];
     stopAtConnect?: boolean;
+    singleUserSymbols?: boolean;
     qemuPath?: string;
     qemuArgs?: string[];
     program_counter_id?: number;
@@ -187,6 +191,7 @@ export class GDBDebugSession extends DebugSession {
     private currentHook: HookBreakpoint | undefined;
     private pendingBreakpointNode: MINode | undefined;
     private functionBorderNames: string[] = [];  // function-name border BPs to auto-insert on debug-ready
+    private readonly kernelUtoKIds = new Set<number>();
     private functionBorderNamesUtoK: string[] = []; // subset: user_to_kernel direction
     private functionHookNames: string[] = [];    // function-name hook BPs to auto-insert on debug-ready
     // Crates the user enabled via ardb-update-whitelist — re-applied after
@@ -296,6 +301,8 @@ export class GDBDebugSession extends DebugSession {
 
         const self = this;
         const bpgSession: IBreakpointGroupsSession = {
+            singleUserSymbols: config.singleUserSymbols,
+            onSwitchFailure: () => self.sendUserStoppedEvent(),
             get miDebugger(): IDebuggerBackend {
                 return self.miDebugger as unknown as IDebuggerBackend;
             },
@@ -1063,10 +1070,11 @@ export class GDBDebugSession extends DebugSession {
                         // Insert into GDB immediately if connected.
                         // Also track for debug-ready in case GDB hasn't connected yet.
                         if (this.miDebugger && this.gdbReady) {
-                            this.miDebugger.addBreakPoint({ raw: args.function, condition: '' }).then(([ok, brk]) => {
+                            insertBorder(this.miDebugger, args.function).then(([ok, brk]) => {
                                 if (ok && brk?.id) {
                                     const group = this.breakpointGroups?.getCurrentBreakpointGroup();
                                     const border = group?.borders?.find(b => b.function === args.function);
+                                    if (this.functionBorderNamesUtoK.includes(args.function)) this.kernelUtoKIds.add(Number(brk.id));
                                     if (border) border.gdbNumber = brk.id;
                                     console.log(`[ardb] border BP inserted: "${args.function}" → GDB #${brk.id}`);
                                 }
@@ -1371,16 +1379,18 @@ export class GDBDebugSession extends DebugSession {
                 // They are inserted as raw function-name breakpoints and are transparent to the user.
                 for (const funcName of this.functionBorderNames) {
                     try {
-                        const [ok, brk] = await this.miDebugger!.addBreakPoint({ raw: funcName, condition: '' });
+                        const [ok, brk] = await insertBorder(this.miDebugger!, funcName);
                         if (ok && brk?.id) {
                             // Store the GDB breakpoint number back on the Border object
                             // so updateCurrentBreakpointGroup can delete by number on group switch.
                             const group = this.breakpointGroups?.getCurrentBreakpointGroup();
                             const border = group?.borders?.find(b => b.function === funcName);
+                            if (this.functionBorderNamesUtoK.includes(funcName)) this.kernelUtoKIds.add(Number(brk.id));
                             if (border) border.gdbNumber = brk.id;
                             console.log(`[ardb] auto-inserted border BP: "${funcName}" → GDB #${brk.id}`);
                         }
                     } catch (e) {
+                        this.sendEvent(new OutputEvent(`[ARD] 边界断点安装失败 ${funcName} ${e}\n`, 'stderr'));
                         console.error(`[ardb] failed to auto-insert border BP "${funcName}":`, e);
                     }
                 }
@@ -1578,7 +1588,7 @@ export class GDBDebugSession extends DebugSession {
     /** K→U 边界命中后的处置：先读 sepc 分类。
      * SMP=2 内核里 user_return 兼作内核任务的栈切换（sepc 指向内核续点）——
      * 那不是真正的 K→U 切换，静默继续；sepc 指向用户才是真过渡。 */
-    private maybeEnterUserFromBorder(): void {
+    private maybeEnterUserFromBorder(confirmedReturn = false): void {
         if (!this.miDebugger) { return; }
         this.miDebugger.sendCommand('data-evaluate-expression "$sepc"').then(res => {
             const sepcStr = res.result('value') || '';
@@ -1591,7 +1601,8 @@ export class GDBDebugSession extends DebugSession {
             }
             this.tsDiag(`[ts-diag] K→U border hit, sepc=user (${sepcStr}) — real transition`);
             this.refreshNextGroupFromVcpuScan().then(() => {
-                this.osStateTransition(new OSEvent(OSEvents.AT_KERNEL_TO_USER_BORDER));
+                this.osStateTransition(new OSEvent(confirmedReturn
+                    ? OSEvents.USER_RETURN_CONFIRMED : OSEvents.AT_KERNEL_TO_USER_BORDER));
             });
         }).catch(() => {
             // 读 sepc 失败：回退原行为（按真过渡处理）
@@ -1675,7 +1686,12 @@ export class GDBDebugSession extends DebugSession {
     private matchesBorder(frame: {file: string; line: number; function?: string}, border: import('./breakpointGroups').Border, expectedDirection?: 'kernel_to_user' | 'user_to_kernel'): boolean {
         // Direction filter: only match if the border is for the expected direction
         if (expectedDirection && border.direction !== expectedDirection) return false;
-        if (border.function && frame.function && frame.function.includes(border.function)) return true;
+        if (border.function && frame.function && frame.function.includes(border.function)) {
+            // A source breakpoint in the same function is still a user stop.
+            const id = this.recentStopBkptNo;
+            return !id || !border.gdbNumber || id === Number(border.gdbNumber)
+                || (border.direction === 'user_to_kernel' && this.kernelUtoKIds.has(id));
+        }
         if (border.filepath && border.line !== undefined &&
             frame.file === border.filepath && frame.line === border.line) return true;
         return false;
@@ -1921,7 +1937,8 @@ export class GDBDebugSession extends DebugSession {
                     const hookLine = hook.breakpoint.line;
                     const stackFunc = v[0].function;
                     const matchedByFile = hookFile && filepath === hookFile && lineNumber === hookLine;
-                    const matchedByFn = hookFn && stackFunc && stackFunc.includes(hookFn);
+                    const matchedByFn = hookFn && stackFunc && stackFunc.includes(hookFn)
+                        && (!hook.gdbNumber || !this.recentStopBkptNo || Number(hook.gdbNumber) === this.recentStopBkptNo);
                     if (matchedByFile || matchedByFn) {
                         try {
                             const hookResult = await eval(hook.behavior)();
@@ -1943,7 +1960,8 @@ export class GDBDebugSession extends DebugSession {
                     for (const border of currentGroup.borders) {
                         if (this.matchesBorder({file: filepath, line: lineNumber, function: v[0].function}, border, 'kernel_to_user')) {
                             this.pendingBreakpointNode = undefined;
-                            this.maybeEnterUserFromBorder();
+                            this.maybeEnterUserFromBorder(border.function === RISCV_USER_RETURN &&
+                                border.gdbNumber !== undefined && Number(border.gdbNumber) === this.recentStopBkptNo);
                             return;
                         }
                     }
@@ -1956,7 +1974,7 @@ export class GDBDebugSession extends DebugSession {
                 // 多核适配：continue 会原地重入该断点（无限循环）。临时禁用后继续，
                 // 下次停止时由 stopped 处理器自动恢复。
                 const fn = v[0].function;
-                if (fn && this.functionBorderNamesUtoK.some(name => fn.includes(name))) {
+                if (fn && this.kernelUtoKIds.has(this.recentStopBkptNo ?? 0) && this.functionBorderNamesUtoK.some(name => fn.includes(name))) {
                     console.log(`[ardb] U→K border hit in kernel state (fn="${fn}") — internal call, continuing silently`);
                     if (this.recentStopBkptNo) {
                         this.tsDiag(`[ts-diag] U→K-in-kernel: disable ${this.recentStopBkptNo} + continue`);
@@ -2043,6 +2061,7 @@ export class GDBDebugSession extends DebugSession {
                 const content = fs.readFileSync(snapshotPath, 'utf-8');
                 const data = JSON.parse(content);
                 if (data && Array.isArray(data.path)) {
+                    data.program = this.breakpointGroups?.getCurrentBreakpointGroupName();
                     // Classify each node's address space for kernel/user visual distinction
                     for (const node of data.path) {
                         const addr = parseAddr(node.addr);

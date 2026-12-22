@@ -1,0 +1,368 @@
+{
+  "r3": [
+    {
+      "elapsed_s": 259.166,
+      "pc": "0x16ba8",
+      "priv": "0x0",
+      "sepc": "0x16b62",
+      "scause": "0xf",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29
+          }
+        ]
+      }
+    },
+    {
+      "elapsed_s": 297.454,
+      "pc": "0x15f62",
+      "priv": "0x0",
+      "sepc": "0x2097c",
+      "scause": "0x8000000000000005",
+      "sie": "0x222"
+    },
+    {
+      "elapsed_s": 373.696,
+      "pc": "0xffffffc1400883e8",
+      "priv": "0x1",
+      "sepc": "0xffffffc140070fa6",
+      "scause": "0xf",
+      "sie": "0x222",
+      "stval": "0x5e034"
+    }
+  ],
+  "r4": [
+    {
+      "elapsed_s": 216.361,
+      "pc": "0x16ba8",
+      "priv": "0x0",
+      "sepc": "0x16b62",
+      "scause": "0xf",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18,
+            "space": "user"
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29,
+            "space": "user"
+          }
+        ]
+      }
+    },
+    {
+      "elapsed_s": 256.853,
+      "pc": "0xffffffc14006f4ba",
+      "priv": "0x1",
+      "sepc": "0xffffffc14006f4a0",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [],
+        "no_async": true
+      }
+    },
+    {
+      "elapsed_s": 270.453,
+      "pc": "0xffffffc1400a0ffc",
+      "priv": "0x1",
+      "sepc": "0xffffffc1400f5710",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "syscall::trap::handle_syscall::{async_fn#0}",
+            "addr": "0xffffffc149d78af8",
+            "poll": 1,
+            "state": 0,
+            "file": "modules/syscall/src/trap.rs",
+            "line": 43,
+            "space": "kernel"
+          }
+        ]
+      }
+    },
+    {
+      "elapsed_s": 319.728,
+      "pc": "0x15f62",
+      "priv": "0x0",
+      "sepc": "0x2097c",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 3,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18,
+            "space": "user"
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 3,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29,
+            "space": "user"
+          }
+        ]
+      }
+    },
+    {
+      "elapsed_s": 353.126,
+      "pc": "0xffffffc1400883e8",
+      "priv": "0x1",
+      "sepc": "0xffffffc140070fa6",
+      "scause": "0xf",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "syscall::trap::handle_syscall::{async_fn#0}",
+            "addr": "0xffffffc149d79ed8",
+            "poll": 1,
+            "state": 1,
+            "file": "modules/syscall/src/trap.rs",
+            "line": 43,
+            "space": "kernel"
+          }
+        ]
+      },
+      "stval": "0x5e034"
+    }
+  ],
+  "r6": [
+    {
+      "elapsed_s": 543.615,
+      "pc": "0x16ba8",
+      "priv": "0x0",
+      "sepc": "0x16b62",
+      "scause": "0xf",
+      "sie": "0x222",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18,
+            "space": "user"
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29,
+            "space": "user"
+          }
+        ]
+      }
+    }
+  ],
+  "r7": [
+    {
+      "elapsed_s": 216.302,
+      "pc": "0x16ba8",
+      "priv": "0x0",
+      "sepc": "0x16b62",
+      "scause": "0xf",
+      "sie": "0x222",
+      "stval": "0x114e48",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18,
+            "space": "user"
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 0,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29,
+            "space": "user"
+          }
+        ],
+        "program": "pipetest"
+      }
+    },
+    {
+      "elapsed_s": 224.614,
+      "pc": "0xffffffc14006f4ba",
+      "priv": "0x1",
+      "sepc": "0xffffffc14006f4a0",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "stval": "0x0",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [],
+        "no_async": true,
+        "program": "kernel"
+      }
+    },
+    {
+      "elapsed_s": 226.999,
+      "pc": "0xffffffc1400a0ffc",
+      "priv": "0x1",
+      "sepc": "0xffffffc1400f5710",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "stval": "0x0",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "syscall::trap::handle_syscall::{async_fn#0}",
+            "addr": "0xffffffc149d78af8",
+            "poll": 1,
+            "state": 0,
+            "file": "modules/syscall/src/trap.rs",
+            "line": 43,
+            "space": "kernel"
+          }
+        ],
+        "program": "kernel"
+      }
+    },
+    {
+      "elapsed_s": 230.358,
+      "pc": "0x15f62",
+      "priv": "0x0",
+      "sepc": "0x2097c",
+      "scause": "0x8000000000000005",
+      "sie": "0x222",
+      "stval": "0x0",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 1,
+            "func": "pipetest::implementation::async_await::pipe_test::{async_block#0}",
+            "addr": "0x64c0",
+            "poll": 1,
+            "state": 3,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 18,
+            "space": "user"
+          },
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "pipetest::implementation::async_await::reader::{async_fn#0}",
+            "addr": "0x68c0",
+            "poll": 1,
+            "state": 3,
+            "file": "user_apps/pipetest/src/implementation/async_await.rs",
+            "line": 29,
+            "space": "user"
+          }
+        ],
+        "program": "pipetest"
+      }
+    },
+    {
+      "elapsed_s": 240.916,
+      "pc": "0xffffffc1400883e8",
+      "priv": "0x1",
+      "sepc": "0xffffffc140070fa6",
+      "scause": "0xf",
+      "sie": "0x222",
+      "stval": "0x5e034",
+      "snapshot": {
+        "thread_id": 1,
+        "path": [
+          {
+            "type": "async",
+            "cid": 2,
+            "func": "syscall::trap::handle_syscall::{async_fn#0}",
+            "addr": "0xffffffc149d79ed8",
+            "poll": 1,
+            "state": 1,
+            "file": "modules/syscall/src/trap.rs",
+            "line": 43,
+            "space": "kernel"
+          }
+        ],
+        "program": "kernel"
+      }
+    }
+  ]
+}

@@ -4,7 +4,7 @@
 #
 # 用法: ./k3-jtag-boot.sh
 # 前提: k3-power-relay.py 在后台运行（电源自动化）；否则需设置手动电源命令
-#       J-Link 在启动阶段不要插（脚本会在 U-Boot 就绪后提示插入）
+#       默认在 U-Boot 就绪后插 J-Link。实验 C 用 K3_JLINK_PRECONNECTED=1 提前连接。
 # 退出码: 0 = 引导完成，内核已启动；1 = 失败
 
 set -euo pipefail
@@ -80,13 +80,32 @@ trap cleanup EXIT
 # 电源控制
 # ============================================================
 
+manual_confirm() {
+    log ">>> $1，完成后按回车继续（Ctrl+C 退出） <<<"
+    read -r || die "输入已关闭，取消引导"
+}
+
 power_off() {
+    if [[ ${K3_MANUAL_POWER:-0} == 1 ]]; then
+        manual_confirm "请拔掉 K3 电源和 J-Link USB 线，保留串口线和下载线"
+        sleep 2
+        return 0
+    fi
     log "断电"
     eval "$POWER_OFF_CMD"
     sleep 2
 }
 
 power_on() {
+    if [[ ${K3_MANUAL_POWER:-0} == 1 ]]; then
+        if [[ ${K3_JLINK_PRECONNECTED:-0} == 1 ]]; then
+            manual_confirm "保持 K3 断电，先接好 J-Link USB 线"
+            manual_confirm "保持 J-Link 已连接，接通 K3 电源"
+        else
+            manual_confirm "请接通 K3 电源，暂时不要插 J-Link"
+        fi
+        return 0
+    fi
     log "上电"
     eval "$POWER_ON_CMD"
 }
@@ -224,23 +243,32 @@ stop_openocd() {
 
 start_openocd() {
     stop_openocd
+    # 每次启动（包括 halt 重试）先同步轮换日志，避免后台重定向与首次 grep 竞争。
+    local current="$LOG_DIR/openocd.log" previous
+    if [[ -s "$current" ]]; then
+        previous=$(mktemp "$LOG_DIR/openocd.previous.XXXXXX") || return 1
+        mv -- "$current" "$previous" || return 1
+        log "上一轮 OpenOCD 日志: $previous"
+    fi
+    : > "$current" || return 1
     log "启动 OpenOCD"
     nohup "$OPENOCD_BIN" -f "$OPENOCD_IF_CFG" -f "$OPENOCD_TARGET_CFG" \
         -c "adapter speed 100" -c "set CLUSTERS {0}" -c "set CLUSTER0_COREIDS {0}" \
-        >> "$LOG_DIR/openocd.log" 2>&1 &
+        >> "$current" 2>&1 &
     OPENOCD_PID=$!
 
     local timeout=15
     local elapsed=0
     while (( elapsed < timeout )); do
-        if grep -qE "Examined RISC-V core|Found [0-9]+ triggers" "$LOG_DIR/openocd.log" 2>/dev/null; then
-            log "OpenOCD 就绪 (PID $OPENOCD_PID): JTAG 扫描成功"
-            return 0
-        fi
         if ! kill -0 "$OPENOCD_PID" 2>/dev/null; then
             log "[ERROR] OpenOCD 进程退出，日志:"
             tail -5 "$LOG_DIR/openocd.log" | tee -a "$BOOT_LOG"
             return 1
+        fi
+        if grep -qE "Examined RISC-V core|Found [0-9]+ triggers" "$current" &&
+           grep -qF "Listening on port 3333 for gdb connections" "$current"; then
+            log "OpenOCD 就绪 (PID $OPENOCD_PID): JTAG 扫描成功，GDB 端口已监听"
+            return 0
         fi
         sleep 1
         elapsed=$(( elapsed + 1 ))
@@ -329,12 +357,12 @@ boot_sequence() {
     wait_serial_marker "=>" "$STEP_TIMEOUT" || return 1
     log "U-Boot 命令行就绪"
 
-    # 8. 插入 J-Link
-    log ""
-    log "=============================================="
-    log ">>> 现在请插入 J-Link 的 USB 线，然后按回车 <<<"
-    log "=============================================="
-    read -r
+    # 无论何时接线，都等到 U-Boot 就绪后才开始扫描。
+    if [[ ${K3_JLINK_PRECONNECTED:-0} == 1 ]]; then
+        log "J-Link 预连接模式，跳过插线提示"
+    else
+        manual_confirm "现在请插入 J-Link 的 USB 线"
+    fi
 
     # 9. 启动 OpenOCD
     start_openocd || return 1
@@ -356,7 +384,7 @@ boot_sequence() {
     # 13. 立刻 halt CPU。booti 的电源浪涌常把 J-Link USB 打掉线，
     #     OpenOCD 旧句柄失效会导致 halt/读寄存器失败（GDB '0E'）。
     #     失败时重启 OpenOCD 刷新句柄再重试。
-    halt_cpu_robust
+    halt_cpu_robust || return 1
 
     log "========== 引导完成，内核已启动（CPU 已停） =========="
     return 0
@@ -390,7 +418,7 @@ main() {
             log "OpenOCD 日志: $LOG_DIR/openocd.log"
             log "引导日志: $BOOT_LOG"
             log ""
-            log ">>> 现在在 VS Code (async-os-original) 中选 K3: 内核态协程调试，F5 <<<"
+            log ">>> 请使用与 $KERNEL_BIN 对应的 ELF 连接 localhost:3333 <<<"
             if [[ -n "$SERIAL_CAT_PID" ]]; then
                 kill "$SERIAL_CAT_PID" 2>/dev/null || true
                 wait "$SERIAL_CAT_PID" 2>/dev/null || true
@@ -400,7 +428,7 @@ main() {
             exit 0
         fi
         log "[RETRY] 第 $ATTEMPT 次引导失败"
-        if (( ATTEMPT < MAX_RETRY )); then
+        if (( ATTEMPT < MAX_RETRY )) && [[ ${K3_MANUAL_POWER:-0} != 1 ]]; then
             power_off
             sleep 3
         fi

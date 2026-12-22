@@ -643,9 +643,14 @@ export class MI2 extends EventEmitter {
 	async getStack(startFrame: number, maxLevels: number, thread: number): Promise<Stack[]> {
 		const options: string[] = [];
 		if (thread != 0) options.push("--thread " + thread);
-		const depth: number = (await this.sendCommand(["stack-info-depth"].concat(options).join(" "))).result("depth").valueOf();
-		const lowFrame: number = startFrame ? startFrame : 0;
-		const highFrame: number = (maxLevels ? Math.min(depth, lowFrame + maxLevels) : depth) - 1;
+		// Border checks only need frame zero. Unwinding the entire kernel
+		// stack first forces remote reads for callers we will never use.
+		const lowFrame = startFrame || 0;
+		let highFrame = 0;
+		if (lowFrame !== 0 || maxLevels !== 1) {
+			const depth = Number((await this.sendCommand(["stack-info-depth"].concat(options).join(" "))).result("depth"));
+			highFrame = (maxLevels ? Math.min(depth, lowFrame + maxLevels) : depth) - 1;
+		}
 		if (highFrame < lowFrame) return [];
 		options.push(lowFrame.toString());
 		options.push(highFrame.toString());

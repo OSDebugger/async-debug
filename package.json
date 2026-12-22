@@ -80,6 +80,11 @@
                 "description": "GDB commands to run after connecting",
                 "default": []
               },
+              "singleUserSymbols": {
+                "type": "boolean",
+                "description": "Keep symbols for only one user program at a time when user address spaces overlap. Requires sequential user programs.",
+                "default": false
+              },
               "stopAtConnect": {
                 "type": "boolean",
                 "description": "Whether to stop immediately after connecting to the remote target",

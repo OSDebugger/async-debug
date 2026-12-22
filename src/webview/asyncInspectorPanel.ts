@@ -10,10 +10,20 @@ export class AsyncInspectorPanel {
     private readonly _extensionUri: vscode.Uri;
     private _disposables: vscode.Disposable[] = [];
     private _debugSession: vscode.DebugSession | undefined;
-    private _treeRoots: Map<number, TreeNode> = new Map(); // root CID -> tree node
+    // Each program starts numbering its coroutines at 1.
+    private readonly _programTrees = new Map<string, Map<number, TreeNode>>();
+    private get _treeRoots(): Map<number, TreeNode> {
+        const program = this._lastSnapshot?.program ?? '';
+        let roots = this._programTrees.get(program);
+        if (!roots) {
+            roots = new Map();
+            this._programTrees.set(program, roots);
+        }
+        return roots;
+    }
     /** Cache of the last snapshot, used by selectNode to find frame indices. */
     private _lastSnapshot: SnapshotData | undefined;
-    /** Tracks sync-code stops so the "no async activity" notice fires once per transition. */
+    /** Report missing tracked paths once per transition. */
     private _lastNoAsync = false;
     /** Set on clearTree / session start; first snapshot clears stale roots. */
     private _firstSnapshot = true;
@@ -70,7 +80,7 @@ export class AsyncInspectorPanel {
 
     /** Clear the logical tree and push an empty view (new debug session). */
     public clearTree(): void {
-        this._treeRoots.clear();
+        this._programTrees.clear();
         this._lastSnapshot = undefined;
         this._lastNoAsync = false;
         this._firstSnapshot = true;
@@ -129,7 +139,7 @@ export class AsyncInspectorPanel {
     private async handleReset(): Promise<void> {
         if (this._debugSession) {
             await this._debugSession.customRequest('ardb-reset');
-            this._treeRoots.clear();
+            this.clearTree();
             this._update();
             vscode.window.showInformationMessage('ARD reset completed');
         }
@@ -172,7 +182,7 @@ export class AsyncInspectorPanel {
             // postMessage was dropped due to init timing.
             if (this._firstSnapshot) {
                 this._firstSnapshot = false;
-                this._treeRoots.clear();
+                this._programTrees.clear();
                 this._lastSnapshot = undefined;
                 // Push empty tree to the webview frontend so stale DOM
                 // left over from a previous session is replaced immediately.
@@ -182,19 +192,18 @@ export class AsyncInspectorPanel {
                 });
             }
 
-            // B': stopped in sync code (empty shadow stack). Notify once per
-            // transition; keep the last logical tree rather than fabricating
-            // one from the physical stack.
-            if (snapshot.no_async) {
-                if (!this._lastNoAsync) {
-                    this._lastNoAsync = true;
-                    vscode.window.showInformationMessage('ARD: 当前停在同步代码，无异步活动');
-                }
-                return;
-            }
-            this._lastNoAsync = false;
+            const changedProgram = snapshot.program !== this._lastSnapshot?.program;
             this._lastSnapshot = snapshot;
-            this.updateTreeFromSnapshot(snapshot);
+            if (snapshot.no_async) {
+                if (!this._lastNoAsync || changedProgram) {
+                    vscode.window.showInformationMessage('ARD: 当前没有已跟踪的协程');
+                }
+                this._lastNoAsync = true;
+                if (!changedProgram) return;
+            } else {
+                this._lastNoAsync = false;
+                this.updateTreeFromSnapshot(snapshot);
+            }
 
             this._panel.webview.postMessage({
                 command: 'updateTree',
